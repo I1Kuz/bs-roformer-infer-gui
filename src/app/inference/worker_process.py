@@ -2,28 +2,21 @@
 # pyright: reportUnknownArgumentType=false, reportUnknownParameterType=false
 # pyright: reportMissingImports=false, reportOptionalMemberAccess=false
 #
-# Rationale: torch, numpy, yaml, soundfile and ml_collections are runtime-only
-# dependencies installed in the portable Python runtime, not in the dev venv.
-# Suppressing import and unknown-type rules file-wide avoids noise while keeping
-# all structural and logic checks active.
+# Rationale: torch and backend ML libraries are runtime-only dependencies
+# installed in the portable Python runtime, not strictly stubbed in all envs.
 from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import importlib.metadata
 import importlib.util
-import io
 import json
 import logging
 import os
 import re
-import shutil
-import subprocess as sp
 import sys
 import traceback
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast, final
 
@@ -33,74 +26,59 @@ if str(_src_dir) not in sys.path:
     sys.path.insert(0, str(_src_dir))
 
 from app.core.validation import ContractValidationError
+from app.inference.adapters import BackendAdapter, create_adapter
+from app.inference.adapters.bs_roformer import AdapterError, resolve_bs_roformer_chunk_size
+from app.inference.artifacts import ArtifactError, ArtifactStore
+from app.inference.audio_pipeline import AudioPipeline, PipelineError
 from app.inference.contracts import (
     PROTOCOL_VERSION,
+    AdapterState,
     ErrorDetail,
-    ExportedFileInfo,
     InferDoneEventPayload,
     InferStartEventPayload,
-    InputFingerprint,
     JobRequestSnapshot,
-    JobResult,
     LoadCommandPayload,
     LoadResponseData,
     ModelLoadedEventPayload,
     ModelLoadingEventPayload,
     ProgressEventPayload,
-    PublishManifest,
     ReadyEventPayload,
     SessionKey,
     StageEventPayload,
-    compute_result_compat_digest,
     validate_ipc_envelope,
 )
-from app.inference.file_lock import ExclusiveFileLock
-from app.inference.protocol import AudioExportFormat, WorkerCommand, WorkerEventType
-from app.models.contracts import SCHEMA_VERSION
+from app.inference.options import build_typed_options
+from app.inference.protocol import WorkerCommand, WorkerEventType
 
 # Ensure ffmpeg.exe (which sits next to python.exe) is in PATH
 os.environ["PATH"] += os.pathsep + os.path.dirname(sys.executable)
 
 
-# ---------------------------------------------------------------------------
-# Structured error carrier
-# ---------------------------------------------------------------------------
-
-
-class WorkerTaskError(RuntimeError):
-    def __init__(self, code: str, message: str, *, recoverable: bool = True) -> None:
-        super().__init__(message)
-        self.code: str = code
-        self.message: str = message
-        self.recoverable: bool = recoverable
-
-
-# ---------------------------------------------------------------------------
-# Session state
-# ---------------------------------------------------------------------------
+def _resolve_chunk_size(config: Any, preset: str, vram_limit: float) -> int:  # pyright: ignore[reportUnusedFunction]
+    """Compatibility alias used by existing chunk-preset unit tests."""
+    return resolve_bs_roformer_chunk_size(config, preset, vram_limit)
 
 
 @dataclass
 class SessionState:
-    """Holds all mutable state for a single worker serve session."""
+    """Holds all state for a single worker serve session."""
 
     generation_id: int = 0
-    model: Any = None
-    config: Any = None
-    device: Any = None
-    resolved_device: str = "cpu"
-    vram_limit: float = 0.0
+    adapter: BackendAdapter | None = None
     session_key: SessionKey | None = None
+    resolved_device: str = "cpu"
     backend_runtime_version: str = "0.0.0"
+    artifact_store: ArtifactStore | None = None
+    audio_pipeline: AudioPipeline = field(default_factory=AudioPipeline)
 
     @property
     def is_loaded(self) -> bool:
-        return (
-            self.model is not None
-            and self.config is not None
-            and self.device is not None
-            and self.session_key is not None
-        )
+        return self.adapter is not None and self.session_key is not None
+
+    def get_artifact_store(self) -> ArtifactStore:
+        if self.artifact_store is None:
+            self.artifact_store = ArtifactStore()
+        return self.artifact_store
 
 
 def _get_backend_runtime_version(backend_id: str) -> str:
@@ -138,86 +116,6 @@ def _probe_backends() -> tuple[tuple[str, ...], dict[str, str]]:
         else:
             unavailable[backend_id] = f"ModuleNotFoundError: No module named '{mod_name}'"
     return tuple(available), unavailable
-
-
-# ---------------------------------------------------------------------------
-# Utility helpers
-# ---------------------------------------------------------------------------
-
-
-def _get_hop_length(config: Any) -> int:
-    """Extracts the STFT hop length from a model config dict."""
-    if hasattr(config, "model") and hasattr(config.model, "stft_hop_length"):
-        return int(config.model.stft_hop_length)
-    if hasattr(config, "audio") and hasattr(config.audio, "hop_length"):
-        return int(config.audio.hop_length)
-    if hasattr(config, "model") and hasattr(config.model, "hop_length"):
-        return int(config.model.hop_length)
-    if hasattr(config, "inference") and hasattr(config.inference, "hop_length"):
-        return int(config.inference.hop_length)
-    return 512
-
-
-def _get_native_chunk_size(config: Any, hop: int) -> int:
-    """Returns the native chunk size from config, rounded to a hop boundary."""
-    native = 588800
-    if hasattr(config, "inference") and hasattr(config.inference, "chunk_size") and config.inference.chunk_size:
-        native = int(config.inference.chunk_size)
-    elif hasattr(config, "audio") and hasattr(config.audio, "chunk_size") and config.audio.chunk_size:
-        native = int(config.audio.chunk_size)
-    return (native // hop) * hop
-
-
-def _resolve_chunk_size(config: Any, preset: str, vram_limit: float) -> int:
-    """Resolves the effective chunk size from a preset string and available VRAM."""
-    import torch
-
-    hop = _get_hop_length(config)
-    native = _get_native_chunk_size(config, hop)
-
-    preset_sizes = {
-        "Small": 352800,
-        "Medium": 470400,
-        "Big": native,
-        "Huge": 705600,
-    }
-
-    norm = preset.strip().lower()
-    for key, samples in preset_sizes.items():
-        if norm.startswith(key.lower()):
-            target = samples if samples > 0 else native
-            return (target // hop) * hop
-
-    chunk = native
-    if torch.cuda.is_available():
-        total_memory = torch.cuda.get_device_properties(0).total_memory
-        gb = total_memory / (1024**3)
-        if 0 < vram_limit < gb:
-            gb = float(vram_limit)
-        if gb < 4.0:
-            chunk = (352800 // hop) * hop
-        elif gb < 5.5:
-            chunk = (470400 // hop) * hop
-        else:
-            chunk = native
-    return chunk
-
-
-def _resolve_chunk_size_and_preset(config: Any, preset: str, vram_limit: float) -> tuple[int, str]:
-    """Resolves effective chunk samples and normalized preset name."""
-    hop = _get_hop_length(config)
-    native = _get_native_chunk_size(config, hop)
-    chunk = _resolve_chunk_size(config, preset, vram_limit)
-    norm = preset.strip().lower()
-    if norm in ("small", "medium", "big", "huge"):
-        return chunk, norm
-    if chunk == (352800 // hop) * hop:
-        return chunk, "small"
-    if chunk == (470400 // hop) * hop:
-        return chunk, "medium"
-    if chunk == native:
-        return chunk, "big"
-    return chunk, "big"
 
 
 # ---------------------------------------------------------------------------
@@ -310,44 +208,6 @@ class ProgressStream:
 
 
 # ---------------------------------------------------------------------------
-# Safe model wrapper — pads/trims model output to match the input chunk length
-# ---------------------------------------------------------------------------
-
-
-@final
-class SafeModelWrapper:
-    """Ensures the model output tensor along the time dimension matches the input chunk length."""
-
-    def __init__(self, inner: Any) -> None:
-        import torch
-
-        self._inner: Any = inner
-        self._torch = torch
-
-    def __call__(self, part: Any, *args: Any, **kwargs: Any) -> Any:
-        torch = self._torch
-        expected_len = part.shape[-1]
-        out = self._inner(part, *args, **kwargs)
-        if isinstance(out, (list, tuple)):
-            res = out[0]
-            if torch.is_tensor(res):
-                if res.shape[-1] < expected_len:
-                    res = torch.nn.functional.pad(res, (0, expected_len - res.shape[-1]))
-                elif res.shape[-1] > expected_len:
-                    res = res[..., :expected_len]
-            return (res, *out[1:])
-        if torch.is_tensor(out):
-            if out.shape[-1] < expected_len:
-                out = torch.nn.functional.pad(out, (0, expected_len - out.shape[-1]))
-            elif out.shape[-1] > expected_len:
-                out = out[..., :expected_len]
-        return out
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
-# ---------------------------------------------------------------------------
 # IPC v1 emitters
 # ---------------------------------------------------------------------------
 
@@ -405,71 +265,14 @@ def _reply_v1(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_bs_roformer_slug(payload: LoadCommandPayload) -> str:
-    if payload.model_spec.legacy_ids:
-        return payload.model_spec.legacy_ids[0]
-    return payload.model_spec.id
+def _resolve_device_string(requested: str) -> str:
+    if requested in ("auto", ""):
+        import torch
 
-
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _resolve_offline_bs_roformer_assets(bs_slug: str, payload: LoadCommandPayload) -> tuple[Path, Path]:
-    """Resolves complete cached (checkpoint, config) locally without ever calling network downloaders."""
-    from bs_roformer.download import MODEL_REGISTRY, models_search_dirs
-
-    try:
-        entry = MODEL_REGISTRY.get(bs_slug)
-    except Exception as exc:
-        raise WorkerTaskError(
-            "ARTIFACT_OFFLINE_MISSING",
-            f"Model {payload.model_spec.id!r} ({bs_slug!r}) not found in registry while offline_mode=True",
-            recoverable=True,
-        ) from exc
-
-    for base in models_search_dirs():
-        model_dir = base / entry.slug
-        ckpt_path = model_dir / entry.checkpoint
-        config_path = model_dir / entry.config
-        if not ckpt_path.is_file() or not config_path.is_file():
-            continue
-        if ckpt_path.stat().st_size <= 0 or config_path.stat().st_size <= 0:
-            continue
-
-        artifacts_ok = True
-        for art in payload.model_spec.artifacts:
-            if not art.required:
-                continue
-            if art.filename == "model.ckpt" and payload.model_spec.source.value == "backend_dynamic" and art.size_bytes == 0 and art.sha256 is None:
-                continue
-            art_path = model_dir / art.filename
-            if not art_path.is_file():
-                artifacts_ok = False
-                break
-            st_size = art_path.stat().st_size
-            if st_size <= 0 or (art.size_bytes > 0 and st_size != art.size_bytes):
-                artifacts_ok = False
-                break
-            if art.sha256 is not None and _file_sha256(art_path) != art.sha256:
-                artifacts_ok = False
-                break
-
-        if artifacts_ok:
-            return ckpt_path, config_path
-
-    raise WorkerTaskError(
-        "ARTIFACT_OFFLINE_MISSING",
-        f"Complete local cache (checkpoint + config) missing for {payload.model_spec.id!r} while offline_mode=True",
-        recoverable=True,
-    )
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if requested == "cuda":
+        return "cuda:0"
+    return requested
 
 
 def _handle_load(
@@ -485,31 +288,9 @@ def _handle_load(
     try:
         payload = LoadCommandPayload.from_dict(req.get("payload"))
         spec = payload.model_spec
-        if spec.backend_id != "bs_roformer_infer":
-            raise WorkerTaskError(
-                "UNSUPPORTED_BACKEND",
-                f"Worker Phase 2 only supports backend 'bs_roformer_infer', got {spec.backend_id!r}",
-                recoverable=False,
-            )
-
-        import torch
-        import yaml
-        from bs_roformer import ensure_model_assets
-        from bs_roformer.inference import SafeLoaderWithTuple
-        from bs_roformer.utils import get_model_from_config
-        from ml_collections import ConfigDict
-
-        dev_req = payload.device_policy.requested_device.value
-        if dev_req in ("auto", ""):
-            torch_device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
-            resolved_dev_str = "cuda:0" if torch.cuda.is_available() else "cpu"
-        else:
-            if dev_req == "cuda" and not torch.cuda.is_available():
-                raise WorkerTaskError("CUDA_UNAVAILABLE", "CUDA requested but not available on this host", recoverable=False)
-            resolved_dev_str = "cuda:0" if dev_req == "cuda" else dev_req
-            torch_device = torch.device(resolved_dev_str)
-
+        resolved_dev_str = _resolve_device_string(payload.device_policy.requested_device.value)
         vram_limit = float(payload.device_policy.vram_limit_gb)
+
         candidate_key = SessionKey.build(
             spec=spec,
             spec_digest=spec.spec_digest(),
@@ -551,14 +332,10 @@ def _handle_load(
             )
             return
 
-        if vram_limit > 0 and torch.cuda.is_available():
-            total_memory = torch.cuda.get_device_properties(0).total_memory
-            limit_bytes = vram_limit * 1024 * 1024 * 1024
-            if limit_bytes < total_memory:
-                try:
-                    torch.cuda.set_per_process_memory_fraction(limit_bytes / total_memory, 0)
-                except Exception as exc:
-                    logging.getLogger("worker").error("Failed to set VRAM limit: %s", exc)
+        if session.adapter is not None:
+            session.adapter.unload()
+            session.adapter = None
+            session.session_key = None
 
         _emit_event(
             real_stdout,
@@ -573,44 +350,47 @@ def _handle_load(
             ).to_dict(),
         )
 
-        bs_slug = _resolve_bs_roformer_slug(payload)
-        if payload.artifact_policy.offline_mode:
-            ckpt_path, config_path = _resolve_offline_bs_roformer_assets(bs_slug, payload)
-        else:
-            ckpt_path, config_path = ensure_model_assets(bs_slug)
+        def _on_progress(stage: str, prog: float, text: str) -> None:
+            if job_id is None:
+                return
+            with contextlib.suppress(Exception):
+                pl = ProgressEventPayload(stage=stage, progress=max(0.0, min(1.0, prog)), text=text)
+                _emit_event(
+                    real_stdout,
+                    generation_id=session.generation_id,
+                    req_id=req_id,
+                    job_id=job_id,
+                    event=WorkerEventType.PROGRESS.value,
+                    payload=pl.to_dict(),
+                )
 
-        with open(config_path, encoding="utf-8") as f:
-            config = ConfigDict(cast(dict[str, Any], yaml.load(f, Loader=SafeLoaderWithTuple)))
+        store = session.get_artifact_store()
+        artifacts = store.resolve(
+            spec,
+            offline_mode=payload.artifact_policy.offline_mode,
+            progress_cb=_on_progress,
+        )
 
-        model = get_model_from_config("bs_roformer", config)
-
-        try:
-            try:
-                state_dict = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
-            except Exception:
-                state_dict = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=False)
-            _ = model.load_state_dict(state_dict)
-        except Exception as load_err:
-            err_str = str(load_err).lower()
-            if "zip archive" in err_str or "corrupt" in err_str or "invalid" in err_str:
-                with contextlib.suppress(Exception):
-                    os.remove(ckpt_path)
-                raise WorkerTaskError(
-                    "CORRUPT_ARTIFACT",
-                    "Model file was corrupted (e.g. from an interrupted download) and has been deleted.",
-                    recoverable=True,
-                ) from load_err
-            raise
-
-        model = model.to(torch_device)
-        _ = model.eval()
+        adapter = create_adapter(spec.backend_id)
+        merged_opts: dict[str, object] = {
+            k: payload.load_options.get(k, fs.default)
+            for k, fs in spec.parameter_schema.items()
+        }
+        typed_load_opts = build_typed_options(spec, merged_opts)
+        adapter.validate(spec, typed_load_opts, artifacts)
+        adapter.load(
+            spec=spec,
+            artifacts=artifacts,
+            device=resolved_dev_str,
+            vram_limit_gb=vram_limit,
+            load_options=typed_load_opts,
+            progress_cb=_on_progress,
+            precision=str(payload.load_options.get("precision", "auto")),
+        )
 
         runtime_ver = _get_backend_runtime_version(spec.backend_id)
-        session.model = model
-        session.config = config
-        session.device = torch_device
+        session.adapter = adapter
         session.resolved_device = resolved_dev_str
-        session.vram_limit = vram_limit
         session.session_key = candidate_key
         session.backend_runtime_version = runtime_ver
 
@@ -644,7 +424,9 @@ def _handle_load(
                 cache_hit=False,
             ).to_dict(),
         )
-    except WorkerTaskError as exc:
+    except (ArtifactError, AdapterError) as exc:
+        session.adapter = None
+        session.session_key = None
         _reply_v1(
             real_stdout,
             generation_id=session.generation_id,
@@ -655,6 +437,8 @@ def _handle_load(
             error=ErrorDetail(code=exc.code, message=exc.message, recoverable=exc.recoverable),
         )
     except ContractValidationError as exc:
+        session.adapter = None
+        session.session_key = None
         _reply_v1(
             real_stdout,
             generation_id=session.generation_id,
@@ -665,6 +449,8 @@ def _handle_load(
             error=ErrorDetail(code=exc.code, message=exc.message, recoverable=False),
         )
     except Exception as exc:
+        session.adapter = None
+        session.session_key = None
         logging.getLogger("worker").error("%s", traceback.format_exc())
         _reply_v1(
             real_stdout,
@@ -679,29 +465,6 @@ def _handle_load(
         progress_stream.set_context(None, None)
 
 
-def _read_and_verify_input(snapshot: JobRequestSnapshot) -> bytes:
-    """Reads input_file ONCE in memory and verifies byte count & SHA-256 against snapshot."""
-    input_path = Path(snapshot.input_file)
-    try:
-        raw_bytes = input_path.read_bytes()
-    except FileNotFoundError as exc:
-        raise WorkerTaskError("INPUT_FILE_MISSING", f"Input file not found: {input_path}", recoverable=False) from exc
-    except OSError as exc:
-        raise WorkerTaskError("INPUT_READ_ERROR", f"Failed to read input file {input_path}: {exc}", recoverable=False) from exc
-
-    actual_fp = InputFingerprint(
-        size_bytes=len(raw_bytes),
-        sha256=hashlib.sha256(raw_bytes).hexdigest(),
-    )
-    if actual_fp != snapshot.input_fingerprint:
-        raise WorkerTaskError(
-            "INPUT_FILE_MODIFIED",
-            f"Input file {input_path} changed since snapshot creation",
-            recoverable=False,
-        )
-    return raw_bytes
-
-
 def _handle_infer(
     req: dict[str, object],
     real_stdout: Any,
@@ -712,23 +475,19 @@ def _handle_infer(
     job_id = cast(str | None, req.get("job_id"))
     progress_stream.set_context(req_id, job_id)
     input_file_str = ""
-    staging_dir: Path | None = None
-    staging_lock: ExclusiveFileLock | None = None
 
     try:
         snapshot = JobRequestSnapshot.from_dict(req.get("snapshot"))
         input_file_str = snapshot.input_file
         job_id = snapshot.job_id
 
-        if not session.is_loaded or session.session_key is None:
-            raise WorkerTaskError("NO_MODEL_LOADED", "No model loaded for inference", recoverable=True)
+        if not session.is_loaded or session.adapter is None or session.session_key is None:
+            raise AdapterError("NO_MODEL_LOADED", "No model loaded for inference", recoverable=True)
         if session.session_key.model_id != snapshot.model_spec_snapshot.id or session.session_key.spec_digest != snapshot.spec_digest:
-            raise WorkerTaskError("SESSION_MISMATCH", "Loaded session does not match job snapshot", recoverable=True)
+            raise AdapterError("SESSION_MISMATCH", "Loaded session does not match job snapshot", recoverable=True)
 
-        import numpy as np
-        import soundfile as sf
-        import torch
-        from bs_roformer.utils import demix_track
+        adapter = session.adapter
+        typed_options = build_typed_options(snapshot.model_spec_snapshot, snapshot.model_options)
 
         _emit_event(
             real_stdout,
@@ -741,251 +500,50 @@ def _handle_infer(
                 model_id=snapshot.model_spec_snapshot.id,
             ).to_dict(),
         )
-        _emit_event(
-            real_stdout,
-            generation_id=session.generation_id,
-            req_id=req_id,
-            job_id=job_id,
-            event="stage",
-            payload=StageEventPayload(stage="preparing", detail=f"Verifying {Path(snapshot.input_file).name}").to_dict(),
-        )
 
-        # Open & verify input bytes ONCE to prevent TOCTOU tampering between snapshot and inference.
-        raw_bytes = _read_and_verify_input(snapshot)
+        if hasattr(adapter, "resolve_runtime_options"):
+            resolved_options, precision = cast(Any, adapter).resolve_runtime_options(typed_options)
+        else:
+            resolved_options = dict(snapshot.model_options)
+            precision = "fp16" if session.resolved_device.startswith("cuda") else "fp32"
 
-        raw_chunk_preset = str(snapshot.model_options.get("chunk_preset", "auto"))
-        overlap = int(cast(int, snapshot.model_options.get("roformer_overlap", 4)))
-        chunk_size, resolved_preset = _resolve_chunk_size_and_preset(session.config, raw_chunk_preset, session.vram_limit)
-        hop = _get_hop_length(session.config)
+        raw_seed = snapshot.model_options.get("seed")
+        seed = int(raw_seed) if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) else None
 
-        if hasattr(session.config, "inference"):
-            session.config.inference.chunk_size = chunk_size
-            session.config.inference.num_overlap = overlap
-            if hasattr(session.config.inference, "dim_t") and hop:
-                session.config.inference.dim_t = chunk_size // hop
-        if hasattr(session.config, "audio"):
-            session.config.audio.chunk_size = chunk_size
-            if hasattr(session.config.audio, "dim_t") and hop:
-                session.config.audio.dim_t = chunk_size // hop
-            if hasattr(session.config.audio, "num_overlap"):
-                session.config.audio.num_overlap = overlap
+        def _on_progress(stage: str, prog: float, text: str) -> None:
+            with contextlib.suppress(Exception):
+                pl = ProgressEventPayload(stage=stage, progress=max(0.0, min(1.0, prog)), text=text)
+                _emit_event(
+                    real_stdout,
+                    generation_id=session.generation_id,
+                    req_id=req_id,
+                    job_id=job_id,
+                    event=WorkerEventType.PROGRESS.value,
+                    payload=pl.to_dict(),
+                )
 
-        resolved_precision = "fp16" if session.resolved_device.startswith("cuda") else "fp32"
-        resolved_options: dict[str, int | float | bool | str | None] = {
-            "chunk_preset": resolved_preset,
-            "chunk_samples": int(chunk_size),
-            "roformer_overlap": overlap,
-        }
-        compat_digest = compute_result_compat_digest(
-            input_fingerprint=snapshot.input_fingerprint,
-            model_id=snapshot.model_spec_snapshot.id,
-            revision=snapshot.model_spec_snapshot.revision,
-            spec_digest=snapshot.spec_digest,
+        def _on_stage(stage: str, detail: str) -> None:
+            with contextlib.suppress(Exception):
+                _emit_event(
+                    real_stdout,
+                    generation_id=session.generation_id,
+                    req_id=req_id,
+                    job_id=job_id,
+                    event="stage",
+                    payload=StageEventPayload(stage=stage, detail=detail).to_dict(),
+                )
+
+        job_result = session.audio_pipeline.run(
+            snapshot=snapshot,
+            adapter=adapter,
+            typed_options=typed_options,
             resolved_options=resolved_options,
             resolved_device=session.resolved_device,
-            precision=resolved_precision,
-            seed=None,
-            derived_outputs_enabled=snapshot.derived_outputs_enabled,
-            export_policy=snapshot.export_policy,
+            precision=precision,
+            seed=seed,
             backend_runtime_version=session.backend_runtime_version,
-        )
-
-        _emit_event(
-            real_stdout,
-            generation_id=session.generation_id,
-            req_id=req_id,
-            job_id=job_id,
-            event=WorkerEventType.PROGRESS_TEXT.value,
-            payload={"text": f"Loading audio {Path(snapshot.input_file).name} into memory..."},
-        )
-
-        try:
-            mix, sr = sf.read(io.BytesIO(raw_bytes))
-        except Exception as read_err:
-            try:
-                res_proc = sp.run(
-                    ["ffmpeg", "-y", "-i", "pipe:0", "-f", "wav", "pipe:1"],
-                    input=raw_bytes,
-                    check=True,
-                    stdout=sp.PIPE,
-                    stderr=sp.DEVNULL,
-                )
-                mix, sr = sf.read(io.BytesIO(res_proc.stdout))
-            except Exception:
-                raise WorkerTaskError("UNSUPPORTED_INPUT", f"Failed to decode audio: {read_err}", recoverable=False) from read_err
-
-        original_mono = mix.ndim == 1
-        if original_mono:
-            mix = np.stack([mix, mix], axis=-1)
-
-        _emit_event(
-            real_stdout,
-            generation_id=session.generation_id,
-            req_id=req_id,
-            job_id=job_id,
-            event="stage",
-            payload=StageEventPayload(stage="separating", detail="Running model separation").to_dict(),
-        )
-
-        mixture = torch.tensor(mix.T, dtype=torch.float32)
-        safe_model = SafeModelWrapper(session.model)
-        res, _ = demix_track(session.config, safe_model, mixture, session.device, None)
-
-        instruments: list[str] = list(session.config.training.instruments)
-        target_instr = getattr(session.config.training, "target_instrument", None)
-        if target_instr is not None:
-            instruments = [str(target_instr)]
-
-        base_dir = Path(snapshot.output_policy.base_dir)
-        base_dir.mkdir(parents=True, exist_ok=True)
-        target_dir = Path(snapshot.output_policy.target_dir)
-        staging_dir = base_dir / f".staging-{snapshot.job_id}"
-        staging_lock_path = base_dir / f".staging-{snapshot.job_id}.lock"
-        publish_lock_path = base_dir / ".publish.lock"
-
-        staging_lock = ExclusiveFileLock(staging_lock_path, timeout_sec=5.0, cleanup_on_exit=True)
-        _ = staging_lock.__enter__()
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        staging_dir.mkdir(parents=True, exist_ok=True)
-
-        _emit_event(
-            real_stdout,
-            generation_id=session.generation_id,
-            req_id=req_id,
-            job_id=job_id,
-            event="stage",
-            payload=StageEventPayload(stage="exporting", detail="Exporting separated stems").to_dict(),
-        )
-
-        export_format = snapshot.export_policy.format.value
-        safe_stem = snapshot.output_policy.safe_track_stem
-        exported_files: list[ExportedFileInfo] = []
-
-        def save_track(data: Any, stem_name: str, kind: str) -> None:
-            assert staging_dir is not None
-            arr = np.asarray(data, dtype=np.float32)
-            base_name = f"{safe_stem}_{stem_name}"
-            channels = 1 if arr.ndim == 1 else int(arr.shape[1])
-            duration_samples = int(arr.shape[0])
-            peak = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
-
-            if export_format == AudioExportFormat.MP3_320.value:
-                filename = f"{base_name}.mp3"
-                stage_path = staging_dir / filename
-                temp_wav = staging_dir / f"{base_name}.temp.wav"
-                sf.write(temp_wav, arr, sr, subtype="FLOAT")
-                try:
-                    _ = sp.run(
-                        ["ffmpeg", "-y", "-i", str(temp_wav), "-b:a", "320k", str(stage_path)],
-                        check=True,
-                        stdout=sp.DEVNULL,
-                        stderr=sp.DEVNULL,
-                    )
-                except FileNotFoundError as exc:
-                    raise WorkerTaskError(
-                        "FFMPEG_MISSING",
-                        "FFmpeg is required for MP3 export. Please install FFmpeg or choose WAV/FLAC format.",
-                        recoverable=False,
-                    ) from exc
-                finally:
-                    temp_wav.unlink(missing_ok=True)
-            elif export_format == AudioExportFormat.FLAC.value:
-                filename = f"{base_name}.flac"
-                stage_path = staging_dir / filename
-                sf.write(stage_path, arr, sr, format="FLAC")
-            elif export_format == AudioExportFormat.WAV_16.value:
-                filename = f"{base_name}.wav"
-                stage_path = staging_dir / filename
-                sf.write(stage_path, arr, sr, subtype="PCM_16")
-            elif export_format == AudioExportFormat.WAV_24.value:
-                filename = f"{base_name}.wav"
-                stage_path = staging_dir / filename
-                sf.write(stage_path, arr, sr, subtype="PCM_24")
-            else:
-                filename = f"{base_name}.wav"
-                stage_path = staging_dir / filename
-                sf.write(stage_path, arr, sr, subtype="FLOAT")
-
-            exported_files.append(
-                ExportedFileInfo(
-                    stem=stem_name,
-                    kind="derived" if kind == "derived" else "stem",
-                    path=str(target_dir / filename),
-                    format=export_format,
-                    sample_rate=int(sr),
-                    channels=channels,
-                    duration_samples=duration_samples,
-                    peak=peak,
-                    size_bytes=int(stage_path.stat().st_size),
-                )
-            )
-
-        for instr in instruments:
-            track_output = res[instr].T
-            if original_mono:
-                track_output = track_output[:, 0]
-            save_track(track_output, instr, "stem")
-
-        if instruments and "instrumental" in snapshot.derived_outputs_enabled:
-            instrumental = mix - res[instruments[0]].T
-            if original_mono:
-                instrumental = instrumental[:, 0]
-            save_track(instrumental, "instrumental", "derived")
-
-        manifest = PublishManifest(
-            schema_version=SCHEMA_VERSION,
-            job_id=snapshot.job_id,
-            committed_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            request_digest=snapshot.request_digest,
-            result_compat_digest=compat_digest,
-            spec_digest=snapshot.spec_digest,
-            model_id=snapshot.model_spec_snapshot.id,
-            revision=snapshot.model_spec_snapshot.revision,
-            resolved_device=session.resolved_device,
-            resolved_options=resolved_options,
-            input_fingerprint=snapshot.input_fingerprint,
-            source_sample_rate=int(sr),
-            processing_sample_rate=int(sr),
-            export_sample_rate=int(sr),
-            attenuation_factor=1.0,
-            created_files=tuple(exported_files),
-            warnings=(),
-        )
-
-        manifest_stage_path = staging_dir / "manifest.json"
-        with open(manifest_stage_path, "w", encoding="utf-8") as mf:
-            _ = mf.write(json.dumps(manifest.to_dict(), indent=2, allow_nan=False))
-            mf.flush()
-            os.fsync(mf.fileno())
-
-        # Atomic Commit Point under .publish.lock
-        with ExclusiveFileLock(publish_lock_path, timeout_sec=15.0):
-            if target_dir.exists():
-                raise WorkerTaskError(
-                    "PUBLISH_CONFLICT",
-                    f"Target output directory already exists: {target_dir}",
-                    recoverable=False,
-                )
-            os.replace(staging_dir, target_dir)
-            staging_dir = None
-
-        job_result = JobResult(
-            job_id=snapshot.job_id,
-            status="Finished",
-            output_dir=str(target_dir),
-            manifest_path=str(target_dir / "manifest.json"),
-            resolved_device=session.resolved_device,
-            resolved_options=resolved_options,
-            source_sample_rate=int(sr),
-            processing_sample_rate=int(sr),
-            export_sample_rate=int(sr),
-            attenuation_factor=1.0,
-            skipped_existing=False,
-            reused_from_job_id=None,
-            created_files=manifest.created_files,
-            existing_files=(),
-            warnings=(),
+            progress_cb=_on_progress,
+            on_stage=_on_stage,
         )
 
         _emit_event(
@@ -1005,7 +563,12 @@ def _handle_infer(
             status="success",
             data=job_result.to_dict(),
         )
-    except WorkerTaskError as exc:
+    except (PipelineError, AdapterError) as exc:
+        if session.adapter is not None and getattr(session.adapter, "state", None) == AdapterState.POISONED:
+            with contextlib.suppress(Exception):
+                session.adapter.unload()
+            session.adapter = None
+            session.session_key = None
         if input_file_str and job_id:
             with contextlib.suppress(Exception):
                 _emit_event(
@@ -1037,6 +600,11 @@ def _handle_infer(
         )
     except Exception as exc:
         logging.getLogger("worker").error("%s", traceback.format_exc())
+        if session.adapter is not None:
+            with contextlib.suppress(Exception):
+                session.adapter.unload()
+            session.adapter = None
+            session.session_key = None
         if input_file_str and job_id:
             with contextlib.suppress(Exception):
                 _emit_event(
@@ -1057,10 +625,6 @@ def _handle_infer(
             error=ErrorDetail(code="INFER_FAILED", message=str(exc), recoverable=True),
         )
     finally:
-        if staging_dir is not None and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        if staging_lock is not None:
-            staging_lock.release()
         progress_stream.set_context(None, None)
 
 
@@ -1095,7 +659,6 @@ def handle_registry() -> None:
 
 
 def handle_serve(generation_id: int) -> None:
-    # Capture real stdout before redirecting library prints to stderr/ProgressStream.
     real_stdout = sys.stdout
     original_stderr = sys.stderr
 
@@ -1109,7 +672,6 @@ def handle_serve(generation_id: int) -> None:
     session = SessionState(generation_id=generation_id)
     available_backends, unavailable_backends = _probe_backends()
 
-    # Emit mandatory READY handshake immediately after starting serve mode.
     _emit_event(
         real_stdout,
         generation_id=generation_id,
@@ -1175,6 +737,9 @@ def handle_serve(generation_id: int) -> None:
                 data=None,
             )
         elif cmd == WorkerCommand.EXIT:
+            if session.adapter is not None:
+                with contextlib.suppress(Exception):
+                    session.adapter.unload()
             _reply_v1(
                 real_stdout,
                 generation_id=generation_id,

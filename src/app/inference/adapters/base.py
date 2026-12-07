@@ -66,6 +66,7 @@ class BackendAdapter(Protocol):
         vram_limit_gb: float,
         load_options: TypedOptions,
         progress_cb: ProgressCallback,
+        precision: str = "auto",
     ) -> None: ...
 
     def separate(

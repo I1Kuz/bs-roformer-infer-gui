@@ -4,3 +4,4 @@ torchaudio>=2.6.0
 sv-ttk
 pywinstyles
 bs-roformer-infer>=0.1.5
+soxr>=1.2.0
