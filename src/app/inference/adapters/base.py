@@ -36,8 +36,8 @@ class ResolvedArtifacts:
     config_file: Path | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.files_by_role, MappingProxyType):
-            object.__setattr__(self, "files_by_role", MappingProxyType(dict(self.files_by_role)))
+        copied = {k: tuple(v) for k, v in self.files_by_role.items()}
+        object.__setattr__(self, "files_by_role", MappingProxyType(copied))
 
 
 @dataclass(frozen=True, slots=True)

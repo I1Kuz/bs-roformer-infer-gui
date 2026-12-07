@@ -4,6 +4,7 @@ from enum import StrEnum
 class WorkerCommand(StrEnum):
     LOAD = "load"
     INFER = "infer"
+    CANCEL = "cancel"
     EXIT = "exit"
 
 

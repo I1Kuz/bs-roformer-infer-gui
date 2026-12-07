@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from types import MappingProxyType
 
 from app.core.validation import ContractValidationError
-from app.models.contracts import ModelSpec
+from app.models.contracts import ModelSpec, ParameterFieldSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,12 +48,94 @@ type TypedOptions = (
     | OpenUnmixOptions
 )
 
+_ARCH_TO_OPTIONS_CLS: dict[str, type[TypedOptions]] = {
+    "bs_roformer": RoFormerOptions,
+    "mel_band_roformer": RoFormerOptions,
+    "htdemucs": DemucsOptions,
+    "htdemucs_ft": DemucsOptions,
+    "htdemucs_6s": DemucsOptions,
+    "mdx23c": Mdx23cOptions,
+    "scnet": ScNetOptions,
+    "open_unmix": OpenUnmixOptions,
+}
+
+
+LOAD_RUNTIME_OPTION_SCHEMA: Mapping[str, ParameterFieldSpec] = MappingProxyType(
+    {
+        "precision": ParameterFieldSpec(
+            type="enum",
+            unit="dtype",
+            default="auto",
+            enum=("auto", "fp32", "fp16", "bf16"),
+        ),
+    }
+)
+
+
+def validate_load_options(
+    spec: ModelSpec,
+    raw_load_options: Mapping[str, object] | None = None,
+) -> MappingProxyType[str, int | float | bool | str | None]:
+    """Validates load_options against runtime load schema and spec's requires_reload parameters."""
+    reload_schema: dict[str, ParameterFieldSpec] = {
+        key: field_spec
+        for key, field_spec in spec.parameter_schema.items()
+        if field_spec.requires_reload
+    }
+    combined_schema: dict[str, ParameterFieldSpec] = dict(LOAD_RUNTIME_OPTION_SCHEMA)
+    for key, field_spec in reload_schema.items():
+        combined_schema[key] = field_spec
+
+    raw = raw_load_options or {}
+    unknown = set(raw.keys()) - set(combined_schema.keys())
+    if unknown:
+        raise ContractValidationError(
+            "UNKNOWN_LOAD_OPTION",
+            f"Unknown load option(s) for model {spec.id!r}: {sorted(unknown)}",
+        )
+
+    validated: dict[str, int | float | bool | str | None] = {}
+    for key, field_spec in combined_schema.items():
+        if key in raw:
+            validated[key] = field_spec.validate_value(raw[key], f"load_options.{key}")
+        else:
+            validated[key] = field_spec.default
+    return MappingProxyType(validated)
+
+
+def extract_load_options(
+    spec: ModelSpec,
+    model_options: Mapping[str, object],
+) -> MappingProxyType[str, int | float | bool | str | None]:
+    """Extracts and validates load-scoped options (runtime load defaults + requires_reload params)."""
+    raw_reload: dict[str, object] = {
+        key: model_options[key]
+        for key, field_spec in spec.parameter_schema.items()
+        if field_spec.requires_reload and key in model_options
+    }
+    return validate_load_options(spec, raw_reload)
+
+
+def get_supported_option_keys(architecture: str) -> frozenset[str]:
+    cls = _ARCH_TO_OPTIONS_CLS.get(architecture)
+    if cls is None:
+        raise ContractValidationError("UNSUPPORTED_ARCHITECTURE", f"Unsupported architecture: {architecture!r}")
+    return frozenset(f.name for f in fields(cls))
+
 
 def validate_model_options(
     spec: ModelSpec,
     raw_options: Mapping[str, object] | None = None,
 ) -> MappingProxyType[str, int | float | bool | str | None]:
-    """Validates raw options against spec.parameter_schema, rejecting unknown keys."""
+    """Validates raw options against spec.parameter_schema and architecture's supported options."""
+    supported_keys = get_supported_option_keys(spec.architecture)
+    unsupported_schema = set(spec.parameter_schema.keys()) - supported_keys
+    if unsupported_schema:
+        raise ContractValidationError(
+            "UNSUPPORTED_SCHEMA_PARAMETER",
+            f"Architecture {spec.architecture!r} does not support schema parameter(s): {sorted(unsupported_schema)}",
+        )
+
     raw = raw_options or {}
     unknown = set(raw.keys()) - set(spec.parameter_schema.keys())
     if unknown:
@@ -114,6 +196,13 @@ def build_typed_options(
     """Validates raw_options against spec.parameter_schema and builds an immutable TypedOptions."""
     validated = validate_model_options(spec, raw_options)
     arch = spec.architecture
+    supported_keys = get_supported_option_keys(arch)
+    unhandled = set(validated.keys()) - supported_keys
+    if unhandled:
+        raise ContractValidationError(
+            "UNSUPPORTED_SCHEMA_PARAMETER",
+            f"Typed options for {arch!r} cannot handle parameter(s): {sorted(unhandled)}",
+        )
 
     if arch in ("bs_roformer", "mel_band_roformer"):
         return RoFormerOptions(

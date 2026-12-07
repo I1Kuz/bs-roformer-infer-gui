@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import StrEnum
 
+from app.inference.contracts import ErrorDetail, JobPhase, JobRequestSnapshot, JobResult
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 
 
@@ -12,6 +15,17 @@ class JobStatus(StrEnum):
     CANCELLED = "Cancelled"
 
 
+_PHASE_TO_UI_STATUS: dict[JobPhase, JobStatus] = {
+    JobPhase.PENDING: JobStatus.PENDING,
+    JobPhase.PREPARING: JobStatus.PROCESSING,
+    JobPhase.SEPARATING: JobStatus.PROCESSING,
+    JobPhase.EXPORTING: JobStatus.PROCESSING,
+    JobPhase.FINISHED: JobStatus.FINISHED,
+    JobPhase.FAILED: JobStatus.FAILED,
+    JobPhase.CANCELLED: JobStatus.CANCELLED,
+}
+
+
 @dataclass(slots=True)
 class Job:
     id: str
@@ -19,10 +33,28 @@ class Job:
     output_dir: str
     model_id: str
     status: JobStatus = JobStatus.PENDING
+    phase: JobPhase = JobPhase.PENDING
     status_text: str | None = None
     progress: float = 0.0
     progress_str: str = ""
     error: str | None = None
+    error_detail: ErrorDetail | None = None
+    snapshot: JobRequestSnapshot | None = None
+    result: JobResult | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.phase in (JobPhase.FINISHED, JobPhase.FAILED, JobPhase.CANCELLED) or self.status in (
+            JobStatus.FINISHED,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        )
+
+    def set_phase(self, phase: JobPhase) -> None:
+        if self.is_terminal and phase != self.phase:
+            raise RuntimeError(f"Illegal transition from terminal phase {self.phase!r} to {phase!r} for job {self.id}")
+        self.phase = phase
+        self.status = _PHASE_TO_UI_STATUS[phase]
 
 
 @dataclass(slots=True)
@@ -54,6 +86,7 @@ class ChunkPreset:
         samples: Number of audio samples per chunk. 0 means "use native
               model chunk size from config".
     """
+
     key: str
     label: str
     min_vram_gb: float

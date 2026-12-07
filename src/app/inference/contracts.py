@@ -18,7 +18,7 @@ from app.core.validation import (
     require_int,
     require_str,
 )
-from app.inference.options import validate_model_options
+from app.inference.options import build_typed_options, validate_load_options, validate_model_options
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.models.contracts import (
     SCHEMA_VERSION,
@@ -359,6 +359,7 @@ class JobRequestSnapshot:
             )
 
         validated_opts = validate_model_options(self.model_spec_snapshot, self.model_options)
+        _ = build_typed_options(self.model_spec_snapshot, validated_opts)
         object.__setattr__(self, "model_options", validated_opts)
 
         if len(set(self.derived_outputs_enabled)) != len(self.derived_outputs_enabled):
@@ -603,9 +604,18 @@ class JobResult:
             if not self.created_files:
                 raise ContractValidationError("INVALID_VALUE", "created_files must not be empty when skipped_existing is False")
         for group_name, files in (("created_files", self.created_files), ("existing_files", self.existing_files)):
-            stems = [f.stem for f in files]
-            if len(set(stems)) != len(stems):
-                raise ContractValidationError("INVALID_VALUE", f"Duplicate stem in JobResult.{group_name}")
+            stems_ci = [f.stem.casefold() for f in files]
+            if len(set(stems_ci)) != len(stems_ci):
+                raise ContractValidationError(
+                    "INVALID_VALUE",
+                    f"Duplicate stem (case-insensitive on Windows) in JobResult.{group_name}",
+                )
+            paths_ci = [Path(f.path).as_posix().casefold() for f in files]
+            if len(set(paths_ci)) != len(paths_ci):
+                raise ContractValidationError(
+                    "INVALID_VALUE",
+                    f"Duplicate output path (case-insensitive on Windows) in JobResult.{group_name}",
+                )
         object.__setattr__(
             self,
             "resolved_options",
@@ -733,9 +743,16 @@ class PublishManifest:
             raise ContractValidationError("INVALID_VALUE", "PublishManifest.attenuation_factor must be finite and > 0")
         if not self.created_files:
             raise ContractValidationError("INVALID_VALUE", "PublishManifest.created_files must not be empty")
-        manifest_stems = [f.stem for f in self.created_files]
-        if len(set(manifest_stems)) != len(manifest_stems):
-            raise ContractValidationError("INVALID_VALUE", "Duplicate stem in PublishManifest.created_files")
+        manifest_stems_ci = [f.stem.casefold() for f in self.created_files]
+        if len(set(manifest_stems_ci)) != len(manifest_stems_ci):
+            raise ContractValidationError(
+                "INVALID_VALUE", "Duplicate stem (case-insensitive on Windows) in PublishManifest.created_files"
+            )
+        manifest_paths_ci = [Path(f.path).as_posix().casefold() for f in self.created_files]
+        if len(set(manifest_paths_ci)) != len(manifest_paths_ci):
+            raise ContractValidationError(
+                "INVALID_VALUE", "Duplicate output path (case-insensitive on Windows) in PublishManifest.created_files"
+            )
         object.__setattr__(
             self,
             "resolved_options",
@@ -885,9 +902,12 @@ class ReadyEventPayload:
     def __post_init__(self) -> None:
         if len(set(self.available_backends)) != len(self.available_backends):
             raise ContractValidationError("INVALID_VALUE", "available_backends must not contain duplicates")
-        if not isinstance(self.unavailable_backends, MappingProxyType):
-            object.__setattr__(self, "unavailable_backends", MappingProxyType(dict(self.unavailable_backends)))
-        overlap = set(self.available_backends) & set(self.unavailable_backends.keys())
+        clean_unavail = {
+            require_str(k, "unavailable_backends key"): require_str(v, f"unavailable_backends[{k}]", non_empty=False)
+            for k, v in self.unavailable_backends.items()
+        }
+        object.__setattr__(self, "unavailable_backends", MappingProxyType(clean_unavail))
+        overlap = set(self.available_backends) & set(clean_unavail.keys())
         if overlap:
             raise ContractValidationError(
                 "INVALID_VALUE",
@@ -915,6 +935,262 @@ class ReadyEventPayload:
         )
 
 
+V1_IPC_COMMANDS: frozenset[str] = frozenset({"load", "infer", "cancel", "exit"})
+V1_IPC_EVENTS: frozenset[str] = frozenset(
+    {"ready", "stage", "progress", "progress_text", "model_loading", "model_loaded", "infer_start", "infer_done"}
+)
+V1_IPC_STAGES: frozenset[str] = frozenset(
+    {"preparing", "downloading", "loading", "resampling", "separating", "exporting"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressEventPayload:
+    stage: str
+    progress: float
+    text: str = ""
+
+    def __post_init__(self) -> None:
+        if self.stage not in V1_IPC_STAGES:
+            raise ContractValidationError("INVALID_VALUE", f"Invalid IPC stage: {self.stage!r}")
+        if not math.isfinite(self.progress) or not (0.0 <= self.progress <= 1.0):
+            raise ContractValidationError("INVALID_VALUE", "ProgressEventPayload.progress must be in [0.0, 1.0]")
+
+    def to_dict(self) -> dict[str, object]:
+        return {"stage": self.stage, "progress": self.progress, "text": self.text}
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ProgressEventPayload:
+        d = require_dict(raw, "ProgressEventPayload")
+        reject_unknown_keys(d, frozenset({"stage", "progress", "text"}), "ProgressEventPayload")
+        return cls(
+            stage=require_str(d.get("stage"), "ProgressEventPayload.stage"),
+            progress=require_float(d.get("progress"), "ProgressEventPayload.progress"),
+            text=require_str(d.get("text", ""), "ProgressEventPayload.text", non_empty=False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StageEventPayload:
+    stage: str
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if self.stage not in V1_IPC_STAGES:
+            raise ContractValidationError("INVALID_VALUE", f"Invalid IPC stage: {self.stage!r}")
+
+    def to_dict(self) -> dict[str, object]:
+        return {"stage": self.stage, "detail": self.detail}
+
+    @classmethod
+    def from_dict(cls, raw: object) -> StageEventPayload:
+        d = require_dict(raw, "StageEventPayload")
+        reject_unknown_keys(d, frozenset({"stage", "detail"}), "StageEventPayload")
+        return cls(
+            stage=require_str(d.get("stage"), "StageEventPayload.stage"),
+            detail=require_str(d.get("detail", ""), "StageEventPayload.detail", non_empty=False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ModelLoadingEventPayload:
+    model_id: str
+    revision: str
+    backend_id: str
+
+    def __post_init__(self) -> None:
+        _ = validate_model_id(self.model_id)
+        _ = validate_safe_path_token(self.revision, "ModelLoadingEventPayload.revision")
+        if not self.backend_id.strip():
+            raise ContractValidationError("INVALID_VALUE", "ModelLoadingEventPayload.backend_id must not be empty")
+
+    def to_dict(self) -> dict[str, object]:
+        return {"model_id": self.model_id, "revision": self.revision, "backend_id": self.backend_id}
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ModelLoadingEventPayload:
+        d = require_dict(raw, "ModelLoadingEventPayload")
+        reject_unknown_keys(d, frozenset({"model_id", "revision", "backend_id"}), "ModelLoadingEventPayload")
+        return cls(
+            model_id=require_str(d.get("model_id"), "ModelLoadingEventPayload.model_id"),
+            revision=require_str(d.get("revision"), "ModelLoadingEventPayload.revision"),
+            backend_id=require_str(d.get("backend_id"), "ModelLoadingEventPayload.backend_id"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ModelLoadedEventPayload:
+    model_id: str
+    revision: str
+    backend_id: str
+    resolved_device: str
+    cache_hit: bool = False
+
+    def __post_init__(self) -> None:
+        _ = validate_model_id(self.model_id)
+        _ = validate_safe_path_token(self.revision, "ModelLoadedEventPayload.revision")
+        if not self.backend_id.strip() or not self.resolved_device.strip():
+            raise ContractValidationError("INVALID_VALUE", "backend_id and resolved_device must not be empty")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_id": self.model_id,
+            "revision": self.revision,
+            "backend_id": self.backend_id,
+            "resolved_device": self.resolved_device,
+            "cache_hit": self.cache_hit,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ModelLoadedEventPayload:
+        d = require_dict(raw, "ModelLoadedEventPayload")
+        reject_unknown_keys(
+            d,
+            frozenset({"model_id", "revision", "backend_id", "resolved_device", "cache_hit"}),
+            "ModelLoadedEventPayload",
+        )
+        return cls(
+            model_id=require_str(d.get("model_id"), "ModelLoadedEventPayload.model_id"),
+            revision=require_str(d.get("revision"), "ModelLoadedEventPayload.revision"),
+            backend_id=require_str(d.get("backend_id"), "ModelLoadedEventPayload.backend_id"),
+            resolved_device=require_str(d.get("resolved_device"), "ModelLoadedEventPayload.resolved_device"),
+            cache_hit=require_bool(d.get("cache_hit", False), "ModelLoadedEventPayload.cache_hit"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InferStartEventPayload:
+    input_file: str
+    model_id: str
+
+    def __post_init__(self) -> None:
+        if not self.input_file.strip():
+            raise ContractValidationError("INVALID_VALUE", "InferStartEventPayload.input_file must not be empty")
+        _ = validate_model_id(self.model_id)
+
+    def to_dict(self) -> dict[str, object]:
+        return {"input_file": self.input_file, "model_id": self.model_id}
+
+    @classmethod
+    def from_dict(cls, raw: object) -> InferStartEventPayload:
+        d = require_dict(raw, "InferStartEventPayload")
+        reject_unknown_keys(d, frozenset({"input_file", "model_id"}), "InferStartEventPayload")
+        return cls(
+            input_file=require_str(d.get("input_file"), "InferStartEventPayload.input_file"),
+            model_id=require_str(d.get("model_id"), "InferStartEventPayload.model_id"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InferDoneEventPayload:
+    input_file: str
+    status: Literal["success", "error", "cancelled"]
+
+    def __post_init__(self) -> None:
+        if not self.input_file.strip():
+            raise ContractValidationError("INVALID_VALUE", "InferDoneEventPayload.input_file must not be empty")
+        if self.status not in ("success", "error", "cancelled"):
+            raise ContractValidationError("INVALID_VALUE", f"Invalid InferDoneEventPayload.status: {self.status!r}")
+
+    def to_dict(self) -> dict[str, object]:
+        return {"input_file": self.input_file, "status": self.status}
+
+    @classmethod
+    def from_dict(cls, raw: object) -> InferDoneEventPayload:
+        d = require_dict(raw, "InferDoneEventPayload")
+        reject_unknown_keys(d, frozenset({"input_file", "status"}), "InferDoneEventPayload")
+        st = require_str(d.get("status"), "InferDoneEventPayload.status")
+        if st == "success":
+            st_lit: Literal["success", "error", "cancelled"] = "success"
+        elif st == "error":
+            st_lit = "error"
+        elif st == "cancelled":
+            st_lit = "cancelled"
+        else:
+            raise ContractValidationError("INVALID_VALUE", f"Invalid InferDoneEventPayload.status: {st!r}")
+        return cls(
+            input_file=require_str(d.get("input_file"), "InferDoneEventPayload.input_file"),
+            status=st_lit,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LoadResponseData:
+    model_id: str
+    revision: str
+    backend_id: str
+    resolved_device: str
+    backend_runtime_version: str
+    cache_hit: bool
+
+    def __post_init__(self) -> None:
+        _ = validate_model_id(self.model_id)
+        _ = validate_safe_path_token(self.revision, "LoadResponseData.revision")
+        if not self.backend_id.strip() or not self.resolved_device.strip() or not self.backend_runtime_version.strip():
+            raise ContractValidationError("INVALID_VALUE", "LoadResponseData fields must not be empty")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_id": self.model_id,
+            "revision": self.revision,
+            "backend_id": self.backend_id,
+            "resolved_device": self.resolved_device,
+            "backend_runtime_version": self.backend_runtime_version,
+            "cache_hit": self.cache_hit,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> LoadResponseData:
+        d = require_dict(raw, "LoadResponseData")
+        reject_unknown_keys(
+            d,
+            frozenset({"model_id", "revision", "backend_id", "resolved_device", "backend_runtime_version", "cache_hit"}),
+            "LoadResponseData",
+        )
+        return cls(
+            model_id=require_str(d.get("model_id"), "LoadResponseData.model_id"),
+            revision=require_str(d.get("revision"), "LoadResponseData.revision"),
+            backend_id=require_str(d.get("backend_id"), "LoadResponseData.backend_id"),
+            resolved_device=require_str(d.get("resolved_device"), "LoadResponseData.resolved_device"),
+            backend_runtime_version=require_str(d.get("backend_runtime_version"), "LoadResponseData.backend_runtime_version"),
+            cache_hit=require_bool(d.get("cache_hit"), "LoadResponseData.cache_hit"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LoadCommandPayload:
+    model_spec: ModelSpec
+    device_policy: DevicePolicy
+    artifact_policy: ArtifactPolicy
+    load_options: Mapping[str, int | float | bool | str | None] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        validated = validate_load_options(self.model_spec, self.load_options)
+        object.__setattr__(self, "load_options", validated)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_spec": self.model_spec.to_dict(),
+            "device_policy": self.device_policy.to_dict(),
+            "artifact_policy": self.artifact_policy.to_dict(),
+            "load_options": dict(self.load_options),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> LoadCommandPayload:
+        d = require_dict(raw, "LoadCommandPayload")
+        reject_unknown_keys(d, frozenset({"model_spec", "device_policy", "artifact_policy", "load_options"}), "LoadCommandPayload")
+        spec = ModelSpec.from_dict(d.get("model_spec"))
+        raw_opts = require_dict(d.get("load_options", {}), "LoadCommandPayload.load_options")
+        validated = validate_load_options(spec, raw_opts)
+        return cls(
+            model_spec=spec,
+            device_policy=DevicePolicy.from_dict(d.get("device_policy")),
+            artifact_policy=ArtifactPolicy.from_dict(d.get("artifact_policy")),
+            load_options=validated,
+        )
+
+
 _COMMAND_ENVELOPE_KEYS: frozenset[str] = frozenset(
     {"protocol_version", "req_id", "generation_id", "command", "job_id", "snapshot", "payload"}
 )
@@ -922,12 +1198,83 @@ _EVENT_ENVELOPE_KEYS: frozenset[str] = frozenset(
     {"protocol_version", "req_id", "generation_id", "event", "job_id", "payload"}
 )
 _RESPONSE_ENVELOPE_KEYS: frozenset[str] = frozenset(
-    {"protocol_version", "req_id", "generation_id", "status", "job_id", "data", "error"}
+    {"protocol_version", "req_id", "generation_id", "response_for", "status", "job_id", "data", "error"}
 )
 
 
-def validate_ipc_envelope(raw: object) -> dict[str, object]:
-    """Validates common IPC envelope fields (protocol_version, generation_id, req_id, job_id)."""
+def _validate_ipc_command(d: dict[str, object], job_id: object) -> None:
+    reject_unknown_keys(d, _COMMAND_ENVELOPE_KEYS, "IPCCommand")
+    cmd = require_str(d.get("command"), "IPCEnvelope.command")
+    if cmd not in V1_IPC_COMMANDS:
+        raise ContractValidationError("UNKNOWN_IPC_COMMAND", f"Unknown IPC command: {cmd!r}")
+
+    if cmd == "infer":
+        if job_id is None or not _UUID_OR_ID_RE.fullmatch(str(job_id)):
+            raise ContractValidationError("INVALID_ENVELOPE", "Command 'infer' requires valid non-null job_id")
+        if "snapshot" not in d or d.get("snapshot") is None:
+            raise ContractValidationError("MISSING_FIELD", "Command 'infer' requires 'snapshot'")
+        if d.get("payload") is not None:
+            raise ContractValidationError("INVALID_ENVELOPE", "Command 'infer' must not carry 'payload'")
+        snap = JobRequestSnapshot.from_dict(d.get("snapshot"))
+        if snap.job_id != job_id:
+            raise ContractValidationError(
+                "INVALID_ENVELOPE",
+                f"Command 'infer' job_id ({job_id!r}) != snapshot.job_id ({snap.job_id!r})",
+            )
+    elif cmd == "load":
+        if d.get("snapshot") is not None:
+            raise ContractValidationError("INVALID_ENVELOPE", "Command 'load' must not carry 'snapshot'")
+        _ = LoadCommandPayload.from_dict(d.get("payload"))
+    elif cmd == "cancel":
+        if job_id is None or not _UUID_OR_ID_RE.fullmatch(str(job_id)):
+            raise ContractValidationError("INVALID_ENVELOPE", "Command 'cancel' requires valid non-null job_id")
+        if d.get("snapshot") is not None or d.get("payload") is not None:
+            raise ContractValidationError("INVALID_ENVELOPE", "Command 'cancel' must not carry snapshot or payload")
+    elif cmd == "exit":
+        if job_id is not None or d.get("snapshot") is not None or d.get("payload") is not None:
+            raise ContractValidationError("INVALID_ENVELOPE", "Command 'exit' must not carry job_id, snapshot, or payload")
+
+
+def _validate_ipc_event(d: dict[str, object], req_id: object, job_id: object) -> None:
+    reject_unknown_keys(d, _EVENT_ENVELOPE_KEYS, "IPCEvent")
+    ev = require_str(d.get("event"), "IPCEnvelope.event")
+    if ev not in V1_IPC_EVENTS:
+        raise ContractValidationError("UNKNOWN_IPC_EVENT", f"Unknown IPC event: {ev!r}")
+
+    if ev == "ready":
+        if req_id is not None or job_id is not None:
+            raise ContractValidationError("INVALID_ENVELOPE", "Event 'ready' must have req_id=None and job_id=None")
+        _ = ReadyEventPayload.from_dict(d.get("payload"))
+        return
+
+    if req_id is None:
+        raise ContractValidationError("MISSING_FIELD", f"Event {ev!r} requires non-null req_id")
+
+    if ev in ("stage", "progress", "progress_text", "infer_start", "infer_done") and (
+        job_id is None or not _UUID_OR_ID_RE.fullmatch(str(job_id))
+    ):
+        raise ContractValidationError("INVALID_ENVELOPE", f"Event {ev!r} requires valid non-null job_id")
+
+    if ev == "progress":
+        _ = ProgressEventPayload.from_dict(d.get("payload"))
+    elif ev == "progress_text":
+        pl = require_dict(d.get("payload"), "ProgressTextPayload")
+        reject_unknown_keys(pl, frozenset({"text"}), "ProgressTextPayload")
+        _ = require_str(pl.get("text"), "ProgressTextPayload.text", non_empty=False)
+    elif ev == "stage":
+        _ = StageEventPayload.from_dict(d.get("payload"))
+    elif ev == "model_loading":
+        _ = ModelLoadingEventPayload.from_dict(d.get("payload"))
+    elif ev == "model_loaded":
+        _ = ModelLoadedEventPayload.from_dict(d.get("payload"))
+    elif ev == "infer_start":
+        _ = InferStartEventPayload.from_dict(d.get("payload"))
+    elif ev == "infer_done":
+        _ = InferDoneEventPayload.from_dict(d.get("payload"))
+
+
+def validate_ipc_envelope(raw: object, *, expected_command: str | None = None) -> dict[str, object]:
+    """Validates IPC envelope structure and command/event/response message contracts."""
     d = require_dict(raw, "IPCEnvelope")
     pv = require_int(d.get("protocol_version"), "IPCEnvelope.protocol_version")
     if pv != PROTOCOL_VERSION:
@@ -948,15 +1295,11 @@ def validate_ipc_envelope(raw: object) -> dict[str, object]:
         _ = require_str(job_id, "IPCEnvelope.job_id")
 
     if "command" in d:
-        reject_unknown_keys(d, _COMMAND_ENVELOPE_KEYS, "IPCCommand")
-        _ = require_str(d.get("command"), "IPCEnvelope.command")
         if req_id is None:
             raise ContractValidationError("MISSING_FIELD", "Command envelope requires non-null req_id")
+        _validate_ipc_command(d, job_id)
     elif "event" in d:
-        reject_unknown_keys(d, _EVENT_ENVELOPE_KEYS, "IPCEvent")
-        ev = require_str(d.get("event"), "IPCEnvelope.event")
-        if ev == "ready":
-            _ = ReadyEventPayload.from_dict(d.get("payload"))
+        _validate_ipc_event(d, req_id, job_id)
     elif "status" in d:
         reject_unknown_keys(d, _RESPONSE_ENVELOPE_KEYS, "IPCResponse")
         status = require_str(d.get("status"), "IPCEnvelope.status")
@@ -964,12 +1307,49 @@ def validate_ipc_envelope(raw: object) -> dict[str, object]:
             raise ContractValidationError("INVALID_VALUE", f"Invalid response status: {status!r}")
         if req_id is None:
             raise ContractValidationError("MISSING_FIELD", "Response envelope requires non-null req_id")
+
+        response_for_raw = d.get("response_for")
+        if response_for_raw is None:
+            if expected_command is None:
+                raise ContractValidationError("MISSING_FIELD", "Response envelope requires 'response_for' command discriminator")
+            response_for = expected_command
+        else:
+            response_for = require_str(response_for_raw, "IPCEnvelope.response_for")
+            if expected_command is not None and response_for != expected_command:
+                raise ContractValidationError(
+                    "INVALID_ENVELOPE",
+                    f"Response 'response_for' ({response_for!r}) != expected command ({expected_command!r})",
+                )
+        if response_for not in V1_IPC_COMMANDS:
+            raise ContractValidationError("UNKNOWN_IPC_COMMAND", f"Unknown response_for command: {response_for!r}")
+
         if status == "error":
             _ = ErrorDetail.from_dict(d.get("error"))
             if d.get("data") is not None:
                 raise ContractValidationError("INVALID_ENVELOPE", "Error response must not contain non-null 'data'")
-        elif status == "success" and d.get("error") is not None:
-            raise ContractValidationError("INVALID_ENVELOPE", "Success response must not contain non-null 'error'")
+        elif status == "worker_stopped":
+            if d.get("data") is not None:
+                raise ContractValidationError("INVALID_ENVELOPE", "worker_stopped response must not contain non-null 'data'")
+        elif status == "success":
+            if d.get("error") is not None:
+                raise ContractValidationError("INVALID_ENVELOPE", "Success response must not contain non-null 'error'")
+            data = d.get("data")
+            if response_for == "infer":
+                if job_id is None or not _UUID_OR_ID_RE.fullmatch(str(job_id)):
+                    raise ContractValidationError("INVALID_ENVELOPE", "Infer response requires valid non-null job_id")
+                res = JobResult.from_dict(data)
+                if res.job_id != job_id:
+                    raise ContractValidationError(
+                        "INVALID_ENVELOPE",
+                        f"Response job_id ({job_id!r}) != JobResult.job_id ({res.job_id!r})",
+                    )
+            elif response_for == "load":
+                _ = LoadResponseData.from_dict(data)
+            elif response_for in ("cancel", "exit") and data is not None:
+                raise ContractValidationError(
+                    "INVALID_ENVELOPE",
+                    f"Success response for {response_for!r} must have data=None",
+                )
     else:
         raise ContractValidationError("INVALID_ENVELOPE", "IPC message must contain 'command', 'event', or 'status'")
 

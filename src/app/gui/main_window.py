@@ -30,6 +30,14 @@ from app.gui.styles import (
 )
 from app.gui.utils import apply_dark_titlebar
 from app.gui.widgets.queue_panel import QueuePanel
+from app.inference.contracts import (
+    ArtifactPolicy,
+    ClippingPolicy,
+    ConflictPolicy,
+    DevicePolicy,
+    ExportPolicy,
+    SampleRateMode,
+)
 from app.inference.job import (
     CHUNK_PRESETS,
     Job,
@@ -37,6 +45,7 @@ from app.inference.job import (
     get_chunk_preset_key,
     get_chunk_preset_label,
 )
+from app.inference.job_builder import build_legacy_bs_roformer_spec, normalize_bs_roformer_chunk_preset
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.inference.queue_manager import QueueManager
 from app.models.manager import ModelManager, ModelMetadata
@@ -654,6 +663,42 @@ class MainWindow(tk.Tk):
     # Queue Management & Actions
     # ------------------------------------------------------------------
 
+    def _enqueue_file_async(self, input_file: str, base_out: str) -> None:
+        """Captures current UI settings and prepares an immutable JobRequestSnapshot off the Tk thread."""
+        model_id = self.settings.selected_model
+        meta = self.model_manager.get_model(model_id)
+        spec = build_legacy_bs_roformer_spec(model_id, meta)
+        raw_opts: dict[str, object] = {
+            "chunk_preset": normalize_bs_roformer_chunk_preset(self.settings.chunk_size_preset),
+            "roformer_overlap": max(1, min(16, int(self.settings.overlap))),
+        }
+        try:
+            dev_enum = InferenceDevice(self.settings.device)
+        except ValueError:
+            dev_enum = InferenceDevice.AUTO
+        try:
+            fmt_enum = AudioExportFormat(self.settings.export_format)
+        except ValueError:
+            fmt_enum = AudioExportFormat.WAV_32_FLOAT
+
+        _ = self.queue_manager.enqueue_async(
+            input_file=input_file,
+            model_spec=spec,
+            raw_options=raw_opts,
+            device_policy=DevicePolicy(
+                requested_device=dev_enum,
+                vram_limit_gb=max(0.0, float(self.settings.vram_limit)),
+            ),
+            artifact_policy=ArtifactPolicy(offline_mode=False),
+            export_policy=ExportPolicy(
+                format=fmt_enum,
+                sample_rate_mode=SampleRateMode.MODEL_NATIVE,
+                conflict_policy=ConflictPolicy.NEW_RUN_DIR,
+                clipping_policy=ClippingPolicy.WARN_ONLY,
+            ),
+            base_output_dir=base_out,
+        )
+
     def _on_add_files_clicked(self) -> None:
         t = get_translations()
         filetypes = [
@@ -668,10 +713,7 @@ class MainWindow(tk.Tk):
         if files:
             out_d = self._get_effective_output_dir()
             for f in files:
-                target_out = out_d
-                if self.settings.create_subfolder_per_track:
-                    target_out = str(Path(target_out) / Path(f).stem)
-                self.queue_manager.add_job(f, target_out, self.settings.selected_model)
+                self._enqueue_file_async(f, out_d)
 
     def _on_paths_dropped(self, paths: list[str]) -> None:
         audio_files: list[str] = []
@@ -686,14 +728,11 @@ class MainWindow(tk.Tk):
             return
 
         out_d = self._get_effective_output_dir()
-        existing_files = {j.input_file for j in self.queue_manager.jobs}
+        existing_files = self.queue_manager.tracked_input_files()
         for f in audio_files:
             if f in existing_files:
                 continue
-            target_out = out_d
-            if self.settings.create_subfolder_per_track:
-                target_out = str(Path(target_out) / Path(f).stem)
-            self.queue_manager.add_job(f, target_out, self.settings.selected_model)
+            self._enqueue_file_async(f, out_d)
             existing_files.add(f)
 
     def _get_effective_output_dir(self) -> str:
@@ -712,7 +751,7 @@ class MainWindow(tk.Tk):
             self.queue_manager.clear_jobs()
             self.queue_panel.clear_all()
 
-        existing_files = {j.input_file for j in self.queue_manager.jobs}
+        existing_files = self.queue_manager.tracked_input_files()
         out_d = self._get_effective_output_dir()
         effective_out_path = Path(out_d).resolve()
 
@@ -727,10 +766,8 @@ class MainWindow(tk.Tk):
             if f in existing_files:
                 continue
 
-            target_out = out_d
-            if self.settings.create_subfolder_per_track:
-                target_out = str(Path(target_out) / Path(f).stem)
-            self.queue_manager.add_job(f, target_out, self.settings.selected_model)
+            self._enqueue_file_async(f, out_d)
+            existing_files.add(f)
 
     def _show_help(self) -> None:
         dlg = HelpDialog(self)
@@ -747,13 +784,13 @@ class MainWindow(tk.Tk):
 
         # Check if queue has jobs
         pending_jobs = [j for j in self.queue_manager.jobs if j.status == JobStatus.PENDING]
-        if not pending_jobs:
+        if not pending_jobs and not self.queue_manager.has_pending_preparations():
             # If queue has no pending jobs (empty or all finished), re-scan input folder
             if self.settings.input_folder and Path(self.settings.input_folder).is_dir():
                 self._scan_folder_into_queue(self.settings.input_folder, clear_existing=True)
                 pending_jobs = [j for j in self.queue_manager.jobs if j.status == JobStatus.PENDING]
 
-            if not pending_jobs:
+            if not pending_jobs and not self.queue_manager.has_pending_preparations():
                 _ = messagebox.showinfo(t.queue.frame_title, t.queue.empty_hint)
                 return
 

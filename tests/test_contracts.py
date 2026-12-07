@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
 from app.core.validation import ContractValidationError
+from app.inference.adapters import ResolvedArtifacts
 from app.inference.contracts import (
     PROTOCOL_VERSION,
     ArtifactPolicy,
@@ -16,21 +18,37 @@ from app.inference.contracts import (
     ErrorDetail,
     ExportedFileInfo,
     ExportPolicy,
+    InferDoneEventPayload,
+    InferStartEventPayload,
     InputFingerprint,
     JobRequestSnapshot,
     JobResult,
+    LoadCommandPayload,
+    LoadResponseData,
+    ModelLoadedEventPayload,
+    ModelLoadingEventPayload,
     OutputPolicy,
+    ProgressEventPayload,
     PublishManifest,
     ReadyEventPayload,
     SampleRateMode,
     SessionKey,
+    StageEventPayload,
     compute_result_compat_digest,
     validate_ipc_envelope,
 )
-from app.inference.options import DemucsOptions, RoFormerOptions, build_typed_options, validate_model_options
+from app.inference.options import (
+    DemucsOptions,
+    RoFormerOptions,
+    build_typed_options,
+    get_supported_option_keys,
+    validate_model_options,
+)
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.models.contracts import (
+    ARCHITECTURE_SUPPORTED_PARAMETERS,
     ModelSpec,
+    ParameterFieldSpec,
     sanitize_track_stem,
     sha256_canonical_json,
 )
@@ -529,6 +547,7 @@ def test_output_policy_snapshot_digest_tamper_and_job_result_invariants(tmp_path
         "req_id": "req-1",
         "generation_id": 1,
         "job_id": "job-1",
+        "response_for": "infer",
         "status": "error",
         "error": ErrorDetail(code="CUDA_OOM", message="Out of memory", recoverable=True).to_dict(),
     }
@@ -662,6 +681,7 @@ def test_ipc_envelope_and_session_key_and_manifest_validation(tmp_path: Path) ->
                 "req_id": "req-1",
                 "generation_id": 1,
                 "job_id": "job-1",
+                "response_for": "infer",
                 "status": "success",
                 "data": {},
                 "error": {"code": "X", "message": "err", "recoverable": True},
@@ -685,3 +705,525 @@ def test_ipc_envelope_and_session_key_and_manifest_validation(tmp_path: Path) ->
             base_output_dir=str(tmp_path / "out"),
         )
     assert err_dup_der.value.code == "INVALID_DERIVED_OUTPUT"
+
+
+def test_p1_mapping_proxy_backing_dict_isolation(tmp_path: Path) -> None:
+    base_spec = ModelSpec.from_dict(_make_bs_roformer_dict())
+    backing_schema: dict[str, ParameterFieldSpec] = dict(base_spec.parameter_schema)
+    proxy_schema = MappingProxyType(backing_schema)
+
+    spec = ModelSpec(
+        schema_version=base_spec.schema_version,
+        id=base_spec.id,
+        revision=base_spec.revision,
+        name=base_spec.name,
+        architecture=base_spec.architecture,
+        backend_id=base_spec.backend_id,
+        source=base_spec.source,
+        integrity_level=base_spec.integrity_level,
+        stems=base_spec.stems,
+        derived_outputs=base_spec.derived_outputs,
+        audio_contract=base_spec.audio_contract,
+        device_support=base_spec.device_support,
+        parameter_schema=proxy_schema,
+        presets=base_spec.presets,
+        measured_benchmarks=base_spec.measured_benchmarks,
+        artifacts=base_spec.artifacts,
+        legacy_ids=base_spec.legacy_ids,
+    )
+    digest_before = spec.spec_digest()
+    backing_schema["roformer_overlap"] = ParameterFieldSpec(type="int", unit="steps", default=8, min=1, max=16)
+    assert spec.parameter_schema["roformer_overlap"].default == 4
+    assert spec.spec_digest() == digest_before
+
+    backing_unavail: dict[str, str] = {"pymss_core": "not installed"}
+    ready = ReadyEventPayload(
+        available_backends=("bs_roformer_infer",),
+        unavailable_backends=MappingProxyType(backing_unavail),
+    )
+    backing_unavail["demucs_infer"] = "mutated"
+    assert dict(ready.unavailable_backends) == {"pymss_core": "not installed"}
+
+    w_path = tmp_path / "model.ckpt"
+    backing_files: dict[str, tuple[Path, ...]] = {"weights": (w_path,)}
+    resolved = ResolvedArtifacts(files_by_role=MappingProxyType(backing_files), primary_weights=w_path)
+    backing_files["config"] = (tmp_path / "cfg.yaml",)
+    assert set(resolved.files_by_role.keys()) == {"weights"}
+
+
+def test_p1_reject_unmapped_schema_parameter_and_sync_option_tables() -> None:
+    for arch, supported in ARCHITECTURE_SUPPORTED_PARAMETERS.items():
+        assert get_supported_option_keys(arch) == supported
+
+    raw = _make_bs_roformer_dict()
+    raw["parameter_schema"]["batch_size"] = {
+        "type": "int",
+        "unit": "count",
+        "default": 1,
+        "min": 1,
+        "max": 16,
+        "enum": None,
+        "requires_reload": False,
+    }
+    with pytest.raises(ContractValidationError) as err_spec:
+        _ = ModelSpec.from_dict(raw)
+    assert err_spec.value.code == "UNSUPPORTED_SCHEMA_PARAMETER"
+
+
+def test_p1_ipc_command_and_event_payload_validation(tmp_path: Path) -> None:
+    # infer without job_id -> rejected
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "command": "infer",
+                "job_id": None,
+            }
+        )
+
+    # infer with job_id but missing snapshot -> rejected
+    with pytest.raises(ContractValidationError) as err_no_snap:
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "command": "infer",
+                "job_id": "job-1",
+            }
+        )
+    assert err_no_snap.value.code == "MISSING_FIELD"
+
+    # infer with valid snapshot -> accepted; mismatched job_id -> rejected
+    spec = ModelSpec.from_dict(_make_bs_roformer_dict())
+    snap = JobRequestSnapshot.create(
+        job_id="7f3c9c80-4e1e-4d5a-9b2a-1d2c3e4f5a6b",
+        created_at="2026-12-07T18:30:00Z",
+        input_file=str(tmp_path / "track.wav"),
+        input_fingerprint=InputFingerprint(size_bytes=100, sha256=_SAMPLE_SHA),
+        model_spec=spec,
+        raw_options={},
+        derived_outputs_enabled=(),
+        device_policy=DevicePolicy(requested_device=InferenceDevice.AUTO),
+        artifact_policy=ArtifactPolicy(),
+        export_policy=ExportPolicy(),
+        base_output_dir=str(tmp_path / "out"),
+    )
+    assert (
+        validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-2",
+                "generation_id": 1,
+                "command": "infer",
+                "job_id": snap.job_id,
+                "snapshot": snap.to_dict(),
+            }
+        )["command"]
+        == "infer"
+    )
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-2",
+                "generation_id": 1,
+                "command": "infer",
+                "job_id": "other-job-id",
+                "snapshot": snap.to_dict(),
+            }
+        )
+
+    # unknown command -> rejected
+    with pytest.raises(ContractValidationError) as err_cmd:
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-3",
+                "generation_id": 1,
+                "command": "do_magic",
+            }
+        )
+    assert err_cmd.value.code == "UNKNOWN_IPC_COMMAND"
+
+    # broken progress payload -> rejected
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-4",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "event": "progress",
+                "payload": {"progress": "broken"},
+            }
+        )
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-4",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "event": "progress",
+                "payload": {"stage": "separating", "progress": 1.5, "text": ""},
+            }
+        )
+    assert (
+        validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-4",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "event": "progress",
+                "payload": ProgressEventPayload(stage="separating", progress=0.5, text="50%").to_dict(),
+            }
+        )["event"]
+        == "progress"
+    )
+
+
+def test_p2_windows_case_insensitive_artifact_and_stem_collisions(tmp_path: Path) -> None:
+    # Artifacts differing only in case collide on Windows NTFS
+    raw_ci_art = _make_bs_roformer_dict()
+    dup_art = copy.deepcopy(raw_ci_art["artifacts"][0])
+    dup_art["filename"] = dup_art["filename"].upper()
+    dup_art["role"] = "config"
+    raw_ci_art["artifacts"].append(dup_art)
+    with pytest.raises(ContractValidationError) as err_art:
+        _ = ModelSpec.from_dict(raw_ci_art)
+    assert err_art.value.code == "DUPLICATE_ARTIFACT"
+
+    # Stems differing only in case collide on Windows NTFS
+    raw_ci_stems = _make_bs_roformer_dict()
+    raw_ci_stems["stems"] = ["Vocals", "vocals"]
+    raw_ci_stems["derived_outputs"] = []
+    with pytest.raises(ContractValidationError):
+        _ = ModelSpec.from_dict(raw_ci_stems)
+
+    # Derived output colliding case-insensitively with stem
+    raw_ci_der = _make_bs_roformer_dict()
+    raw_ci_der["stems"] = ["Vocals"]
+    raw_ci_der["derived_outputs"][0]["name"] = "vocals"
+    raw_ci_der["derived_outputs"][0]["sources"] = ["Vocals"]
+    with pytest.raises(ContractValidationError) as err_der:
+        _ = ModelSpec.from_dict(raw_ci_der)
+    assert err_der.value.code == "DERIVED_NAME_COLLISION"
+
+    # JobResult created_files with case-colliding stems/paths
+    f1 = ExportedFileInfo(
+        stem="Vocals",
+        kind="stem",
+        path=str(tmp_path / "Vocals.wav"),
+        format="WAV 32-bit (Float)",
+        sample_rate=44100,
+        channels=2,
+        duration_samples=44100,
+        peak=0.5,
+        size_bytes=1024,
+    )
+    f2 = ExportedFileInfo(
+        stem="vocals",
+        kind="derived",
+        path=str(tmp_path / "vocals.wav"),
+        format="WAV 32-bit (Float)",
+        sample_rate=44100,
+        channels=2,
+        duration_samples=44100,
+        peak=0.5,
+        size_bytes=1024,
+    )
+    with pytest.raises(ContractValidationError):
+        _ = JobResult(
+            job_id="job-1",
+            status="Finished",
+            output_dir=str(tmp_path),
+            manifest_path=str(tmp_path / "manifest.json"),
+            resolved_device="cpu",
+            resolved_options={},
+            source_sample_rate=44100,
+            processing_sample_rate=44100,
+            export_sample_rate=44100,
+            attenuation_factor=1.0,
+            skipped_existing=False,
+            reused_from_job_id=None,
+            created_files=(f1, f2),
+            existing_files=(),
+        )
+
+
+def test_p1_publish_manifest_rejects_empty_created_files(tmp_path: Path) -> None:
+    spec = ModelSpec.from_dict(_make_bs_roformer_dict())
+    manifest_dict = {
+        "schema_version": 1,
+        "job_id": "7f3c9c80-4e1e-4d5a-9b2a-1d2c3e4f5a6b",
+        "committed_at": "2026-12-07T18:35:00Z",
+        "request_digest": _SAMPLE_SHA,
+        "result_compat_digest": _SAMPLE_SHA_2,
+        "spec_digest": spec.spec_digest(),
+        "model_id": spec.id,
+        "revision": spec.revision,
+        "resolved_device": "cpu",
+        "resolved_options": {"chunk_preset": "auto", "roformer_overlap": 4},
+        "input_fingerprint": {"size_bytes": 5000, "sha256": _SAMPLE_SHA},
+        "source_sample_rate": 44100,
+        "processing_sample_rate": 44100,
+        "export_sample_rate": 44100,
+        "attenuation_factor": 1.0,
+        "created_files": [],
+    }
+
+    with pytest.raises(ContractValidationError) as exc_direct:
+        _ = PublishManifest(
+            schema_version=1,
+            job_id="7f3c9c80-4e1e-4d5a-9b2a-1d2c3e4f5a6b",
+            committed_at="2026-12-07T18:35:00Z",
+            request_digest=_SAMPLE_SHA,
+            result_compat_digest=_SAMPLE_SHA_2,
+            spec_digest=spec.spec_digest(),
+            model_id=spec.id,
+            revision=spec.revision,
+            resolved_device="cpu",
+            resolved_options={"chunk_preset": "auto", "roformer_overlap": 4},
+            input_fingerprint=InputFingerprint(size_bytes=5000, sha256=_SAMPLE_SHA),
+            source_sample_rate=44100,
+            processing_sample_rate=44100,
+            export_sample_rate=44100,
+            attenuation_factor=1.0,
+            created_files=(),
+        )
+    assert exc_direct.value.code == "INVALID_VALUE"
+
+    with pytest.raises(ContractValidationError) as exc_dict:
+        _ = PublishManifest.from_dict(manifest_dict)
+    assert exc_dict.value.code == "INVALID_VALUE"
+
+
+def test_p1_ipc_lifecycle_events_and_response_discrimination(tmp_path: Path) -> None:
+    # Reject invalid/unknown fields on lifecycle events
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "event": "stage",
+                "payload": {"stage": 123, "unknown": True},
+            }
+        )
+
+    assert (
+        validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "event": "stage",
+                "payload": StageEventPayload(stage="separating", detail="chunk 1/4").to_dict(),
+            }
+        )["event"]
+        == "stage"
+    )
+
+    for event_name, valid_payload, bad_payload in [
+        (
+            "model_loading",
+            ModelLoadingEventPayload(model_id="bs-roformer-v1", revision="main", backend_id="roformer").to_dict(),
+            {"model_id": "bs-roformer-v1", "revision": "main", "backend_id": "roformer", "extra": 1},
+        ),
+        (
+            "model_loaded",
+            ModelLoadedEventPayload(
+                model_id="bs-roformer-v1",
+                revision="main",
+                backend_id="roformer",
+                resolved_device="cpu",
+                cache_hit=True,
+            ).to_dict(),
+            {"model_id": "bs-roformer-v1", "revision": "main", "backend_id": "roformer"},
+        ),
+        (
+            "infer_start",
+            InferStartEventPayload(input_file=str(tmp_path / "song.wav"), model_id="bs-roformer-v1").to_dict(),
+            {"input_file": "", "model_id": "bs-roformer-v1"},
+        ),
+        (
+            "infer_done",
+            InferDoneEventPayload(input_file=str(tmp_path / "song.wav"), status="success").to_dict(),
+            {"input_file": str(tmp_path / "song.wav"), "status": "Broken"},
+        ),
+    ]:
+        env_ok = {
+            "protocol_version": PROTOCOL_VERSION,
+            "req_id": "req-1",
+            "generation_id": 1,
+            "job_id": "job-1",
+            "event": event_name,
+            "payload": valid_payload,
+        }
+        assert validate_ipc_envelope(env_ok)["event"] == event_name
+
+        env_bad = dict(env_ok)
+        env_bad["payload"] = bad_payload
+        with pytest.raises(ContractValidationError):
+            _ = validate_ipc_envelope(env_bad)
+
+    # Response envelope requires response_for (unless expected_command provided)
+    with pytest.raises(ContractValidationError) as exc_no_disc:
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "status": "success",
+                "data": {"garbage": 1},
+                "error": None,
+            }
+        )
+    assert exc_no_disc.value.code == "MISSING_FIELD"
+
+    # Reject garbage data for infer and load responses
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "job_id": "job-1",
+                "response_for": "infer",
+                "status": "success",
+                "data": {"garbage": 1},
+                "error": None,
+            }
+        )
+
+    with pytest.raises(ContractValidationError):
+        _ = validate_ipc_envelope(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "req_id": "req-1",
+                "generation_id": 1,
+                "job_id": None,
+                "response_for": "load",
+                "status": "success",
+                "data": {"garbage": 1},
+                "error": None,
+            }
+        )
+
+    # Valid load response passes and mismatched expected_command fails
+    load_resp = {
+        "protocol_version": PROTOCOL_VERSION,
+        "req_id": "req-load",
+        "generation_id": 1,
+        "job_id": None,
+        "response_for": "load",
+        "status": "success",
+        "data": LoadResponseData(
+            model_id="bs-roformer-v1",
+            revision="main",
+            backend_id="roformer",
+            resolved_device="cpu",
+            backend_runtime_version="1.0.0",
+            cache_hit=False,
+        ).to_dict(),
+        "error": None,
+    }
+    assert validate_ipc_envelope(load_resp)["response_for"] == "load"
+    with pytest.raises(ContractValidationError) as exc_mismatch:
+        _ = validate_ipc_envelope(load_resp, expected_command="infer")
+    assert exc_mismatch.value.code == "INVALID_ENVELOPE"
+
+    # Valid infer response passes
+    vocals = tmp_path / "vocals.wav"
+    _ = vocals.write_bytes(b"RIFF")
+    job_res = JobResult(
+        job_id="job-1",
+        status="Finished",
+        output_dir=str(tmp_path),
+        manifest_path=str(tmp_path / "manifest.json"),
+        resolved_device="cpu",
+        resolved_options={"precision": "fp32"},
+        source_sample_rate=44100,
+        processing_sample_rate=44100,
+        export_sample_rate=44100,
+        attenuation_factor=1.0,
+        skipped_existing=False,
+        reused_from_job_id=None,
+        created_files=(
+            ExportedFileInfo(
+                stem="vocals",
+                kind="stem",
+                path=str(vocals),
+                format="WAV 32-bit (Float)",
+                sample_rate=44100,
+                channels=2,
+                duration_samples=44100,
+                peak=0.75,
+                size_bytes=4,
+            ),
+        ),
+        existing_files=(),
+    )
+    infer_resp = {
+        "protocol_version": PROTOCOL_VERSION,
+        "req_id": "req-infer",
+        "generation_id": 1,
+        "job_id": "job-1",
+        "response_for": "infer",
+        "status": "success",
+        "data": job_res.to_dict(),
+        "error": None,
+    }
+    assert validate_ipc_envelope(infer_resp, expected_command="infer")["status"] == "success"
+
+
+def test_p2_load_command_payload_enforces_load_options_schema() -> None:
+    spec = ModelSpec.from_dict(_make_bs_roformer_dict())
+    reload_raw = _make_bs_roformer_dict()
+    reload_raw["parameter_schema"]["chunk_preset"]["requires_reload"] = True
+    reload_spec = ModelSpec.from_dict(reload_raw)
+
+    with pytest.raises(ContractValidationError) as exc_unknown:
+        _ = LoadCommandPayload(
+            model_spec=spec,
+            device_policy=DevicePolicy(requested_device="auto"),
+            artifact_policy=ArtifactPolicy(),
+            load_options={"unknown": 123},
+        )
+    assert exc_unknown.value.code == "UNKNOWN_LOAD_OPTION"
+
+    with pytest.raises(ContractValidationError) as exc_bad_prec:
+        _ = LoadCommandPayload(
+            model_spec=spec,
+            device_policy=DevicePolicy(requested_device="auto"),
+            artifact_policy=ArtifactPolicy(),
+            load_options={"precision": "int4"},
+        )
+    assert exc_bad_prec.value.code == "INVALID_PARAMETER_VALUE"
+
+    # Non-reload parameter is rejected in load_options even though it exists in spec
+    with pytest.raises(ContractValidationError) as exc_non_reload:
+        _ = LoadCommandPayload(
+            model_spec=reload_spec,
+            device_policy=DevicePolicy(requested_device="auto"),
+            artifact_policy=ArtifactPolicy(),
+            load_options={"roformer_overlap": 4},
+        )
+    assert exc_non_reload.value.code == "UNKNOWN_LOAD_OPTION"
+
+    valid = LoadCommandPayload(
+        model_spec=reload_spec,
+        device_policy=DevicePolicy(requested_device="auto"),
+        artifact_policy=ArtifactPolicy(),
+        load_options={"precision": "fp16", "chunk_preset": "medium"},
+    )
+    assert valid.load_options["precision"] == "fp16"
+    assert valid.load_options["chunk_preset"] == "medium"
+

@@ -50,6 +50,19 @@ BACKEND_SUPPORTED_ARCHITECTURES: Mapping[str, frozenset[str]] = MappingProxyType
     }
 )
 
+ARCHITECTURE_SUPPORTED_PARAMETERS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "bs_roformer": frozenset({"chunk_preset", "roformer_overlap"}),
+        "mel_band_roformer": frozenset({"chunk_preset", "roformer_overlap"}),
+        "htdemucs": frozenset({"segment_sec", "demucs_overlap", "shifts", "seed"}),
+        "htdemucs_ft": frozenset({"segment_sec", "demucs_overlap", "shifts", "seed"}),
+        "htdemucs_6s": frozenset({"segment_sec", "demucs_overlap", "shifts", "seed"}),
+        "mdx23c": frozenset({"chunk_samples", "mdx_overlap", "tta"}),
+        "scnet": frozenset({"chunk_samples", "scnet_overlap"}),
+        "open_unmix": frozenset(),
+    }
+)
+
 
 class ModelSource(StrEnum):
     BUILTIN = "builtin"
@@ -311,10 +324,10 @@ class DeviceSupportSpec:
     def __post_init__(self) -> None:
         if not self.supports_cuda and not self.supports_cpu:
             raise ContractValidationError("INVALID_VALUE", "At least one of supports_cuda or supports_cpu must be True")
-        if self.measured_min_vram_gb is not None and (
-            not math.isfinite(self.measured_min_vram_gb) or self.measured_min_vram_gb < 0.0
-        ):
-            raise ContractValidationError("INVALID_VALUE", "measured_min_vram_gb must be finite and >= 0, or None")
+        if self.measured_min_vram_gb is not None:
+            if not math.isfinite(self.measured_min_vram_gb) or self.measured_min_vram_gb < 0.0:
+                raise ContractValidationError("INVALID_VALUE", "measured_min_vram_gb must be finite and >= 0, or None")
+            object.__setattr__(self, "measured_min_vram_gb", float(self.measured_min_vram_gb))
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -348,10 +361,14 @@ class ParameterFieldSpec:
     def __post_init__(self) -> None:
         if self.type not in ("int", "float", "bool", "enum"):
             raise ContractValidationError("INVALID_VALUE", f"Unsupported parameter type: {self.type!r}")
-        if self.min is not None and not math.isfinite(self.min):
-            raise ContractValidationError("INVALID_VALUE", "min must be finite")
-        if self.max is not None and not math.isfinite(self.max):
-            raise ContractValidationError("INVALID_VALUE", "max must be finite")
+        if self.min is not None:
+            if not math.isfinite(self.min):
+                raise ContractValidationError("INVALID_VALUE", "min must be finite")
+            object.__setattr__(self, "min", float(self.min))
+        if self.max is not None:
+            if not math.isfinite(self.max):
+                raise ContractValidationError("INVALID_VALUE", "max must be finite")
+            object.__setattr__(self, "max", float(self.max))
         if self.min is not None and self.max is not None and self.min > self.max:
             raise ContractValidationError("INVALID_VALUE", f"min ({self.min}) > max ({self.max})")
         if self.type in ("bool", "enum") and (self.min is not None or self.max is not None):
@@ -518,14 +535,19 @@ class BenchmarkRecord:
     def __post_init__(self) -> None:
         if not math.isfinite(self.duration_sec) or self.duration_sec <= 0.0:
             raise ContractValidationError("INVALID_VALUE", "benchmark.duration_sec must be > 0")
-        if self.segment_sec is not None and (not math.isfinite(self.segment_sec) or self.segment_sec <= 0.0):
-            raise ContractValidationError("INVALID_VALUE", "benchmark.segment_sec must be > 0")
+        object.__setattr__(self, "duration_sec", float(self.duration_sec))
+        if self.segment_sec is not None:
+            if not math.isfinite(self.segment_sec) or self.segment_sec <= 0.0:
+                raise ContractValidationError("INVALID_VALUE", "benchmark.segment_sec must be > 0")
+            object.__setattr__(self, "segment_sec", float(self.segment_sec))
         if self.batch_size < 1:
             raise ContractValidationError("INVALID_VALUE", "benchmark.batch_size must be >= 1")
         if not math.isfinite(self.peak_vram_gb) or self.peak_vram_gb < 0.0:
             raise ContractValidationError("INVALID_VALUE", "benchmark.peak_vram_gb must be >= 0")
+        object.__setattr__(self, "peak_vram_gb", float(self.peak_vram_gb))
         if not math.isfinite(self.processing_time_sec) or self.processing_time_sec <= 0.0:
             raise ContractValidationError("INVALID_VALUE", "benchmark.processing_time_sec must be > 0")
+        object.__setattr__(self, "processing_time_sec", float(self.processing_time_sec))
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -713,25 +735,27 @@ class ModelSpec:
             )
         if not self.stems:
             raise ContractValidationError("INVALID_VALUE", "ModelSpec.stems must not be empty")
-        if len(set(self.stems)) != len(self.stems):
-            raise ContractValidationError("INVALID_VALUE", "ModelSpec.stems must be unique")
+        stem_ci_set = {s.casefold() for s in self.stems}
+        if len(stem_ci_set) != len(self.stems):
+            raise ContractValidationError("INVALID_VALUE", "ModelSpec.stems must be unique (case-insensitive on Windows)")
         for s in self.stems:
             _ = validate_stem_name(s)
 
         stem_set = set(self.stems)
-        derived_names: set[str] = set()
+        derived_names_ci: set[str] = set()
         for d_out in self.derived_outputs:
-            if d_out.name in stem_set:
+            d_ci = d_out.name.casefold()
+            if d_ci in stem_ci_set:
                 raise ContractValidationError(
                     "DERIVED_NAME_COLLISION",
-                    f"derived_outputs name {d_out.name!r} collides with ModelSpec.stems",
+                    f"derived_outputs name {d_out.name!r} collides with ModelSpec.stems (case-insensitive on Windows)",
                 )
-            if d_out.name in derived_names:
+            if d_ci in derived_names_ci:
                 raise ContractValidationError(
                     "DERIVED_NAME_COLLISION",
-                    f"Duplicate derived_outputs name: {d_out.name!r}",
+                    f"Duplicate derived_outputs name (case-insensitive on Windows): {d_out.name!r}",
                 )
-            derived_names.add(d_out.name)
+            derived_names_ci.add(d_ci)
             unknown_sources = set(d_out.sources) - stem_set
             if unknown_sources:
                 raise ContractValidationError(
@@ -742,15 +766,24 @@ class ModelSpec:
         for param_name in self.parameter_schema:
             if not param_name.strip():
                 raise ContractValidationError("INVALID_VALUE", "parameter_schema keys must not be empty")
-        if not isinstance(self.parameter_schema, MappingProxyType):
-            object.__setattr__(self, "parameter_schema", MappingProxyType(dict(self.parameter_schema)))
+        supported_params = ARCHITECTURE_SUPPORTED_PARAMETERS.get(self.architecture)
+        if supported_params is not None:
+            unsupported = set(self.parameter_schema.keys()) - supported_params
+            if unsupported:
+                raise ContractValidationError(
+                    "UNSUPPORTED_SCHEMA_PARAMETER",
+                    f"Architecture {self.architecture!r} does not support parameter_schema key(s): {sorted(unsupported)}",
+                )
+        # Always copy backing mapping so external dict mutation cannot alter ModelSpec or spec_digest
+        object.__setattr__(self, "parameter_schema", MappingProxyType(dict(self.parameter_schema)))
 
-        # Validate presets against parameter_schema and ensure unique preset ids
-        preset_ids: set[str] = set()
+        # Validate presets against parameter_schema and ensure unique preset ids (case-insensitive)
+        preset_ids_ci: set[str] = set()
         for preset in self.presets:
-            if preset.id in preset_ids:
+            pid_ci = preset.id.casefold()
+            if pid_ci in preset_ids_ci:
                 raise ContractValidationError("DUPLICATE_PRESET", f"Duplicate preset id: {preset.id!r}")
-            preset_ids.add(preset.id)
+            preset_ids_ci.add(pid_ci)
             unknown_keys = set(preset.options.keys()) - set(self.parameter_schema.keys())
             if unknown_keys:
                 raise ContractValidationError(
@@ -770,14 +803,16 @@ class ModelSpec:
 
         if not self.artifacts:
             raise ContractValidationError("INVALID_VALUE", "ModelSpec.artifacts must not be empty")
-        seen_filenames: set[str] = set()
+        seen_filenames_ci: set[str] = set()
         has_weights = False
         for art in self.artifacts:
-            if art.filename in seen_filenames:
+            fname_ci = art.filename.casefold()
+            if fname_ci in seen_filenames_ci:
                 raise ContractValidationError(
-                    "DUPLICATE_ARTIFACT", f"Duplicate artifact filename in ModelSpec: {art.filename!r}"
+                    "DUPLICATE_ARTIFACT",
+                    f"Duplicate artifact filename (case-insensitive on Windows) in ModelSpec: {art.filename!r}",
                 )
-            seen_filenames.add(art.filename)
+            seen_filenames_ci.add(fname_ci)
             if art.role == "weights":
                 has_weights = True
             if self.integrity_level == IntegrityLevel.SHA256 and art.required and (art.sha256 is None or art.size_bytes <= 0):
