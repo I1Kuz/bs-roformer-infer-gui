@@ -12,6 +12,8 @@ from app.models.contracts import ModelSpec, ParameterFieldSpec
 class RoFormerOptions:
     chunk_preset: str = "auto"
     roformer_overlap: int = 4
+    batch_size: int = 1
+    tta: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,20 +26,28 @@ class DemucsOptions:
 
 @dataclass(frozen=True, slots=True)
 class Mdx23cOptions:
-    chunk_samples: int = 485100
-    mdx_overlap: int = 2
+    chunk_samples: int | None = None
+    mdx_overlap: int | None = None
     tta: bool = False
+    batch_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)
 class ScNetOptions:
-    chunk_samples: int = 485100
-    scnet_overlap: int = 2
+    chunk_samples: int | None = None
+    scnet_overlap: int | None = None
+    tta: bool = False
+    batch_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)
-class OpenUnmixOptions:
-    pass
+class PyMssOptions:
+    chunk_samples: int | None = None
+    overlap_steps: int | None = None
+    window_size: int = 512
+    aggression: int = 5
+    batch_size: int = 1
+    tta: bool = False
 
 
 type TypedOptions = (
@@ -45,18 +55,41 @@ type TypedOptions = (
     | DemucsOptions
     | Mdx23cOptions
     | ScNetOptions
-    | OpenUnmixOptions
+    | PyMssOptions
+)
+
+_ROFORMER_ARCHES = frozenset(
+    {
+        "bs_roformer",
+        "mel_band_roformer",
+        "bs_roformer_hyperace",
+        "bs_conformer",
+        "mel_band_conformer",
+    }
 )
 
 _ARCH_TO_OPTIONS_CLS: dict[str, type[TypedOptions]] = {
     "bs_roformer": RoFormerOptions,
     "mel_band_roformer": RoFormerOptions,
+    "bs_roformer_hyperace": RoFormerOptions,
+    "bs_conformer": RoFormerOptions,
+    "mel_band_conformer": RoFormerOptions,
     "htdemucs": DemucsOptions,
     "htdemucs_ft": DemucsOptions,
     "htdemucs_6s": DemucsOptions,
     "mdx23c": Mdx23cOptions,
     "scnet": ScNetOptions,
-    "open_unmix": OpenUnmixOptions,
+    "bandit": PyMssOptions,
+    "bandit_v2": PyMssOptions,
+    "apollo": PyMssOptions,
+    "vr": PyMssOptions,
+}
+
+_ARCH_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "bandit": frozenset({"chunk_samples", "overlap_steps", "batch_size", "tta"}),
+    "bandit_v2": frozenset({"chunk_samples", "overlap_steps", "batch_size", "tta"}),
+    "apollo": frozenset({"chunk_samples", "overlap_steps", "batch_size"}),
+    "vr": frozenset({"window_size", "aggression", "batch_size", "tta"}),
 }
 
 
@@ -117,6 +150,8 @@ def extract_load_options(
 
 
 def get_supported_option_keys(architecture: str) -> frozenset[str]:
+    if architecture in _ARCH_ALLOWED_KEYS:
+        return _ARCH_ALLOWED_KEYS[architecture]
     cls = _ARCH_TO_OPTIONS_CLS.get(architecture)
     if cls is None:
         raise ContractValidationError("UNSUPPORTED_ARCHITECTURE", f"Unsupported architecture: {architecture!r}")
@@ -180,9 +215,23 @@ def _require_option_float(validated: Mapping[str, int | float | bool | str | Non
     return float(val)
 
 
-def _require_option_bool(validated: Mapping[str, int | float | bool | str | None], key: str) -> bool:
+def _optional_int(
+    validated: Mapping[str, int | float | bool | str | None],
+    key: str,
+    default: int | None,
+) -> int | None:
+    if key not in validated or validated[key] is None:
+        return default
+    return _require_option_int(validated, key)
+
+
+def _optional_bool(
+    validated: Mapping[str, int | float | bool | str | None],
+    key: str,
+    default: bool,
+) -> bool:
     if key not in validated:
-        raise ContractValidationError("MISSING_SCHEMA_PARAMETER", f"Model parameter_schema missing {key!r}")
+        return default
     val = validated[key]
     if not isinstance(val, bool):
         raise ContractValidationError("INVALID_PARAMETER_VALUE", f"{key!r} must be a bool")
@@ -204,33 +253,48 @@ def build_typed_options(
             f"Typed options for {arch!r} cannot handle parameter(s): {sorted(unhandled)}",
         )
 
-    if arch in ("bs_roformer", "mel_band_roformer"):
+    if arch in _ROFORMER_ARCHES:
+        batch_val = _optional_int(validated, "batch_size", 1)
         return RoFormerOptions(
             chunk_preset=_require_option_str(validated, "chunk_preset"),
             roformer_overlap=_require_option_int(validated, "roformer_overlap"),
+            batch_size=1 if batch_val is None else batch_val,
+            tta=_optional_bool(validated, "tta", False),
         )
     if arch in ("htdemucs", "htdemucs_ft", "htdemucs_6s"):
-        seed: int | None = None
-        if "seed" in validated and validated["seed"] is not None:
-            seed = _require_option_int(validated, "seed")
         return DemucsOptions(
             segment_sec=_require_option_float(validated, "segment_sec"),
             demucs_overlap=_require_option_float(validated, "demucs_overlap"),
             shifts=_require_option_int(validated, "shifts"),
-            seed=seed,
+            seed=_optional_int(validated, "seed", None),
         )
     if arch == "mdx23c":
+        batch_val = _optional_int(validated, "batch_size", 1)
         return Mdx23cOptions(
-            chunk_samples=_require_option_int(validated, "chunk_samples"),
-            mdx_overlap=_require_option_int(validated, "mdx_overlap"),
-            tta=_require_option_bool(validated, "tta"),
+            chunk_samples=_optional_int(validated, "chunk_samples", None),
+            mdx_overlap=_optional_int(validated, "mdx_overlap", None),
+            tta=_optional_bool(validated, "tta", False),
+            batch_size=1 if batch_val is None else batch_val,
         )
     if arch == "scnet":
+        batch_val = _optional_int(validated, "batch_size", 1)
         return ScNetOptions(
-            chunk_samples=_require_option_int(validated, "chunk_samples"),
-            scnet_overlap=_require_option_int(validated, "scnet_overlap"),
+            chunk_samples=_optional_int(validated, "chunk_samples", None),
+            scnet_overlap=_optional_int(validated, "scnet_overlap", None),
+            tta=_optional_bool(validated, "tta", False),
+            batch_size=1 if batch_val is None else batch_val,
         )
-    if arch == "open_unmix":
-        return OpenUnmixOptions()
+    if arch in ("bandit", "bandit_v2", "apollo", "vr"):
+        batch_val = _optional_int(validated, "batch_size", 1)
+        win_val = _optional_int(validated, "window_size", 512)
+        agg_val = _optional_int(validated, "aggression", 5)
+        return PyMssOptions(
+            chunk_samples=_optional_int(validated, "chunk_samples", None),
+            overlap_steps=_optional_int(validated, "overlap_steps", None),
+            window_size=512 if win_val is None else win_val,
+            aggression=5 if agg_val is None else agg_val,
+            batch_size=1 if batch_val is None else batch_val,
+            tta=_optional_bool(validated, "tta", False),
+        )
 
     raise ContractValidationError("UNSUPPORTED_ARCHITECTURE", f"Cannot build typed options for {arch!r}")

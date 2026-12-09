@@ -42,6 +42,7 @@ class ModelTranslations:
     stems_prefix: str
     status_installed: str
     status_online: str
+    err_no_model_selected: str
 
 
 @final
@@ -53,6 +54,12 @@ class SettingsTranslations:
     chunk_size: str
     export_format: str
     overlap: str
+    tta: str
+    batch_size: str
+    offline_mode: str
+    sample_rate_mode: str
+    conflict_policy: str
+    clipping_policy: str
     speed: str
     quality: str
     help: str
@@ -111,13 +118,42 @@ class StatusTranslations:
 @dataclass(frozen=True, slots=True)
 class ModelDialogTranslations:
     title: str
+    search_label: str
+    category_all: str
     col_installed: str
     col_name: str
+    col_arch: str
     col_category: str
+    col_stems: str
+    col_size: str
     installed_yes: str
     installed_no: str
+    btn_import_local: str
+    btn_remove_local: str
+    confirm_remove_title: str
+    confirm_remove_body: str
     btn_select: str
     btn_cancel: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class LocalImportDialogTranslations:
+    title: str
+    model_name: str
+    architecture: str
+    weights_file: str
+    config_file: str
+    browse: str
+    storage_policy: str
+    policy_copy: str
+    policy_reference: str
+    security_note: str
+    btn_import: str
+    btn_cancel: str
+    err_no_weights: str
+    err_rejected_title: str
+    err_failed_title: str
 
 
 @final
@@ -147,6 +183,7 @@ class AppTranslations:
     queue: QueueTranslations
     status: StatusTranslations
     model_dialog: ModelDialogTranslations
+    local_import: LocalImportDialogTranslations
     help_dialog: HelpDialogTranslations
 
 
@@ -281,6 +318,7 @@ _EN_TRANSLATIONS = AppTranslations(
         stems_prefix="Stems:",
         status_installed="Installed",
         status_online="Auto-download",
+        err_no_model_selected="Please select a separation model before adding or processing audio files.",
     ),
     settings=SettingsTranslations(
         frame_title="Inference Settings",
@@ -289,6 +327,12 @@ _EN_TRANSLATIONS = AppTranslations(
         chunk_size="Chunk Size:",
         export_format="Export Format:",
         overlap="Overlap:",
+        tta="TTA",
+        batch_size="Batch:",
+        offline_mode="Offline",
+        sample_rate_mode="Sample Rate:",
+        conflict_policy="Conflicts:",
+        clipping_policy="Clipping:",
         speed="Speed",
         quality="Quality",
         help="Help",
@@ -338,13 +382,39 @@ _EN_TRANSLATIONS = AppTranslations(
     ),
     model_dialog=ModelDialogTranslations(
         title="Select Model",
+        search_label="Search:",
+        category_all="All",
         col_installed="Installed",
         col_name="Name",
+        col_arch="Arch",
         col_category="Category",
+        col_stems="Stems",
+        col_size="Size",
         installed_yes="Yes",
         installed_no="No (auto-download)",
+        btn_import_local="Import Local Model...",
+        btn_remove_local="Remove Local",
+        confirm_remove_title="Remove Local Model",
+        confirm_remove_body="Remove local model '{name}' from registry? Original user files will not be deleted.",
         btn_select="Select",
         btn_cancel="Cancel",
+    ),
+    local_import=LocalImportDialogTranslations(
+        title="Import Local Model",
+        model_name="Model Name:",
+        architecture="Architecture:",
+        weights_file="Weights File:",
+        config_file="YAML Config:",
+        browse="Browse...",
+        storage_policy="Storage Policy:",
+        policy_copy="Copy to App Store",
+        policy_reference="Reference (Verify SHA-256 on run)",
+        security_note="Requires .safetensors or weights_only=True safe checkpoints (untrusted pickles are rejected).",
+        btn_import="Import",
+        btn_cancel="Cancel",
+        err_no_weights="Please select a weights checkpoint file.",
+        err_rejected_title="Import Rejected",
+        err_failed_title="Import Failed",
     ),
     help_dialog=HelpDialogTranslations(
         title="Help & Documentation",
@@ -493,6 +563,7 @@ _UK_TRANSLATIONS = AppTranslations(
         stems_prefix="Доріжки:",
         status_installed="Встановлено",
         status_online="Автозавантаження",
+        err_no_model_selected="Будь ласка, оберіть модель перед додаванням або обробкою аудіофайлів.",
     ),
     settings=SettingsTranslations(
         frame_title="Параметри обробки",
@@ -501,6 +572,12 @@ _UK_TRANSLATIONS = AppTranslations(
         chunk_size="Розмір чанка:",
         export_format="Формат експорту:",
         overlap="Перекриття:",
+        tta="TTA",
+        batch_size="Пакет:",
+        offline_mode="Офлайн",
+        sample_rate_mode="Частота дискр.:",
+        conflict_policy="Конфлікти:",
+        clipping_policy="Кліпінг:",
         speed="Швидкість",
         quality="Якість",
         help="Довідка",
@@ -550,13 +627,39 @@ _UK_TRANSLATIONS = AppTranslations(
     ),
     model_dialog=ModelDialogTranslations(
         title="Вибір моделі",
+        search_label="Пошук:",
+        category_all="Усі",
         col_installed="Встановлено",
         col_name="Назва",
+        col_arch="Архітектура",
         col_category="Категорія",
+        col_stems="Доріжки",
+        col_size="Розмір",
         installed_yes="Так",
         installed_no="Ні (автозавантаження)",
+        btn_import_local="Імпорт локальної моделі...",
+        btn_remove_local="Видалити локальну",
+        confirm_remove_title="Видалити локальну модель",
+        confirm_remove_body="Видалити локальну модель '{name}' з реєстру? Ваші початкові файли не буде видалено.",
         btn_select="Обрати",
         btn_cancel="Скасувати",
+    ),
+    local_import=LocalImportDialogTranslations(
+        title="Імпорт локальної моделі",
+        model_name="Назва моделі:",
+        architecture="Архітектура:",
+        weights_file="Файл ваг:",
+        config_file="YAML-конфіг:",
+        browse="Огляд...",
+        storage_policy="Політика зберігання:",
+        policy_copy="Копіювати в сховище програми",
+        policy_reference="Посилання (перевірка SHA-256 при запуску)",
+        security_note="Потрібні .safetensors або безпечні чекпоїнти weights_only=True (небезпечні pickle відхиляються).",
+        btn_import="Імпортувати",
+        btn_cancel="Скасувати",
+        err_no_weights="Будь ласка, оберіть файл ваг моделі.",
+        err_rejected_title="Імпорт відхилено",
+        err_failed_title="Помилка імпорту",
     ),
     help_dialog=HelpDialogTranslations(
         title="Довідка та документація",

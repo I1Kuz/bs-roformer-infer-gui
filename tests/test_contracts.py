@@ -60,11 +60,11 @@ _SAMPLE_SHA_2 = "24e7d35ee9c64415673d3fd33e06a67cac2c103c5df6267ba1576459c775916
 def _make_bs_roformer_dict() -> dict[str, Any]:
     return {
         "schema_version": 1,
-        "id": "bs_roformer.viperx_vocals",
+        "id": "pymss.viperx_vocals",
         "revision": "1.0.0",
         "name": "BS-RoFormer Vocals",
         "architecture": "bs_roformer",
-        "backend_id": "bs_roformer_infer",
+        "backend_id": "pymss_engine",
         "source": "builtin",
         "integrity_level": "sha256",
         "stems": ["vocals"],
@@ -561,7 +561,7 @@ def test_output_policy_snapshot_digest_tamper_and_job_result_invariants(tmp_path
 
 def test_reject_unsupported_backend_architecture_and_missing_sha256() -> None:
     raw = _make_htdemucs_6s_dict()
-    raw["backend_id"] = "bs_roformer_infer"  # does not support htdemucs_6s
+    raw["backend_id"] = "pymss_engine"  # does not support htdemucs_6s
     with pytest.raises(ContractValidationError) as err:
         _ = ModelSpec.from_dict(raw)
     assert err.value.code == "UNSUPPORTED_BACKEND_ARCHITECTURE"
@@ -581,7 +581,7 @@ def test_ipc_envelope_and_session_key_and_manifest_validation(tmp_path: Path) ->
         "req_id": None,
         "job_id": None,
         "payload": ReadyEventPayload(
-            available_backends=("bs_roformer_infer", "demucs_infer"),
+            available_backends=("pymss_engine", "demucs_infer"),
             unavailable_backends={},
         ).to_dict(),
     }
@@ -738,7 +738,7 @@ def test_p1_mapping_proxy_backing_dict_isolation(tmp_path: Path) -> None:
 
     backing_unavail: dict[str, str] = {"pymss_core": "not installed"}
     ready = ReadyEventPayload(
-        available_backends=("bs_roformer_infer",),
+        available_backends=("pymss_engine",),
         unavailable_backends=MappingProxyType(backing_unavail),
     )
     backing_unavail["demucs_infer"] = "mutated"
@@ -756,7 +756,7 @@ def test_p1_reject_unmapped_schema_parameter_and_sync_option_tables() -> None:
         assert get_supported_option_keys(arch) == supported
 
     raw = _make_bs_roformer_dict()
-    raw["parameter_schema"]["batch_size"] = {
+    raw["parameter_schema"]["unsupported_param"] = {
         "type": "int",
         "unit": "count",
         "default": 1,

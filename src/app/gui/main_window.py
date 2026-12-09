@@ -2,7 +2,7 @@ import os
 import sys
 import threading
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, final
@@ -45,7 +45,7 @@ from app.inference.job import (
     get_chunk_preset_key,
     get_chunk_preset_label,
 )
-from app.inference.job_builder import build_legacy_bs_roformer_spec, normalize_bs_roformer_chunk_preset
+from app.inference.job_builder import build_raw_options_for_spec
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.inference.queue_manager import QueueManager
 from app.models.manager import ModelManager, ModelMetadata
@@ -88,6 +88,11 @@ class MainWindow(tk.Tk):
         self.model_manager = ModelManager()
         self.hardware = HardwareDetector()
         self.queue_manager = QueueManager(self.settings, self._on_job_updated)
+        self._status_refresh_lock: threading.Lock = threading.Lock()
+        self._status_refresh_inflight: bool = False
+        self._status_refresh_rerun: bool = False
+        self._closing: bool = False
+        self._open_selector_dlg: ModelSelectorDialog | None = None
 
         # Loading screen (fluid relative layout)
         self.loading_frame = ttk.Frame(self)
@@ -135,6 +140,8 @@ class MainWindow(tk.Tk):
             self._safe_after(0, lambda: self.loading_lbl_var.set(t.loading.starting_worker))
             success = self.queue_manager.start()
             if success:
+                if self.queue_manager.client.ready_payload is not None:
+                    self.model_manager.apply_ready_payload(self.queue_manager.client.ready_payload)
                 self._safe_after(0, lambda: self.loading_lbl_var.set(t.loading.detecting_hw))
                 _ = self.hardware.detect()
                 self._safe_after(0, lambda: self.loading_lbl_var.set(t.loading.fetching_registry))
@@ -150,10 +157,19 @@ class MainWindow(tk.Tk):
             self.destroy()
             return
 
+        # Migrate legacy selected_model IDs and ensure a valid default model on clean startup
+        _ = self.settings_manager.migrate_selected_model(self.model_manager.resolve_model_id)
+        if not self.settings.selected_model or self.model_manager.get_model_spec(self.settings.selected_model) is None:
+            default_id = self._pick_default_model_id()
+            if default_id:
+                self.settings.selected_model = default_id
+                self.settings_manager.save()
+
         # Auto-configure CUDA if available and device wasn't explicitly pinned
         if self.hardware.cuda_available and self.settings.device in (InferenceDevice.AUTO.value, ""):
             self.settings.device = InferenceDevice.CUDA.value
-            self._save_settings()
+            self.settings_manager.save()
+            self.queue_manager.device = self.settings.device
 
         self.loading_pb.stop()
         self.loading_frame.destroy()
@@ -318,15 +334,6 @@ class MainWindow(tk.Tk):
 
         _ = self.io_frame.columnconfigure(1, weight=1)
 
-        self.subfolder_var = tk.BooleanVar(value=self.settings.create_subfolder_per_track)
-        self.chk_subfolder = ttk.Checkbutton(
-            self.io_frame,
-            text=t.folders.subfolder_per_track,
-            variable=self.subfolder_var,
-            command=self._on_subfolder_toggle,
-        )
-        self.chk_subfolder.grid(row=2, column=1, sticky="w", pady=(4, 0))
-
         # -------------------------------------------------------------
         # 3. Model Information Card
         # -------------------------------------------------------------
@@ -459,6 +466,84 @@ class MainWindow(tk.Tk):
         self.lbl_quality = ttk.Label(overlap_container, text=t.settings.quality, font=("TkDefaultFont", 8))
         self.lbl_quality.pack(side="left", padx=(0, 4))
 
+        # Grid row 2 right: TTA, Batch Size, Offline Mode
+        extra_opts = ttk.Frame(self.adv_frame)
+        extra_opts.grid(row=2, column=2, columnspan=2, sticky="w", pady=(10, 4), padx=15)
+
+        self.tta_var = tk.BooleanVar(value=bool(self.settings.tta))
+        self.chk_tta = ttk.Checkbutton(
+            extra_opts,
+            text=t.settings.tta,
+            variable=self.tta_var,
+            command=self._save_settings,
+        )
+        self.chk_tta.pack(side="left", padx=(0, 12))
+
+        self.lbl_batch = ttk.Label(extra_opts, text=t.settings.batch_size)
+        self.lbl_batch.pack(side="left", padx=(0, 4))
+        self.batch_var = tk.StringVar(value=str(max(1, int(self.settings.batch_size))))
+        self.batch_combo = ttk.Combobox(
+            extra_opts,
+            textvariable=self.batch_var,
+            state="readonly",
+            values=["1", "2", "4", "8"],
+            width=4,
+        )
+        self.batch_combo.pack(side="left", padx=(0, 12))
+        _ = self.batch_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+
+        self.offline_var = tk.BooleanVar(value=bool(self.settings.offline_mode))
+        self.chk_offline = ttk.Checkbutton(
+            extra_opts,
+            text=t.settings.offline_mode,
+            variable=self.offline_var,
+            command=self._save_settings,
+        )
+        self.chk_offline.pack(side="left")
+
+        # Grid row 3: Sample Rate, Conflict Policy, Clipping Policy
+        self.lbl_sr_mode = ttk.Label(self.adv_frame, text=t.settings.sample_rate_mode)
+        self.lbl_sr_mode.grid(row=3, column=0, sticky="w", pady=4, padx=5)
+        self.sr_mode_var = tk.StringVar(value=self.settings.sample_rate_mode)
+        sr_combo = ttk.Combobox(
+            self.adv_frame,
+            textvariable=self.sr_mode_var,
+            state="readonly",
+            values=[m.value for m in SampleRateMode],
+            width=18,
+        )
+        sr_combo.grid(row=3, column=1, sticky="w", pady=4, padx=5)
+        _ = sr_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+
+        policies_right = ttk.Frame(self.adv_frame)
+        policies_right.grid(row=3, column=2, columnspan=2, sticky="w", pady=4, padx=15)
+
+        self.lbl_conflict = ttk.Label(policies_right, text=t.settings.conflict_policy)
+        self.lbl_conflict.pack(side="left", padx=(0, 4))
+        self.conflict_var = tk.StringVar(value=self.settings.conflict_policy)
+        conflict_combo = ttk.Combobox(
+            policies_right,
+            textvariable=self.conflict_var,
+            state="readonly",
+            values=[c.value for c in ConflictPolicy],
+            width=15,
+        )
+        conflict_combo.pack(side="left", padx=(0, 10))
+        _ = conflict_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+
+        self.lbl_clipping = ttk.Label(policies_right, text=t.settings.clipping_policy)
+        self.lbl_clipping.pack(side="left", padx=(0, 4))
+        self.clipping_var = tk.StringVar(value=self.settings.clipping_policy)
+        clipping_combo = ttk.Combobox(
+            policies_right,
+            textvariable=self.clipping_var,
+            state="readonly",
+            values=[c.value for c in ClippingPolicy],
+            width=13,
+        )
+        clipping_combo.pack(side="left")
+        _ = clipping_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+
         _ = self.adv_frame.columnconfigure(3, weight=1)
 
         # -------------------------------------------------------------
@@ -506,7 +591,6 @@ class MainWindow(tk.Tk):
         _ = self.btn_add_files.config(text=f"+ {t.folders.add_files}")
         _ = self.lbl_out_folder.config(text=t.folders.output_folder)
         _ = self.btn_browse_out.config(text=t.folders.browse)
-        _ = self.chk_subfolder.config(text=t.folders.subfolder_per_track)
         _ = self.model_frame.config(text=t.model.frame_title)
         _ = self.btn_change_model.config(text=t.model.change_model)
         _ = self.adv_frame.config(text=t.settings.frame_title)
@@ -516,6 +600,12 @@ class MainWindow(tk.Tk):
         _ = self.lbl_format.config(text=t.settings.export_format)
         _ = self.btn_help.config(text=f"? {t.settings.help}")
         _ = self.lbl_overlap.config(text=t.settings.overlap)
+        _ = self.chk_tta.config(text=t.settings.tta)
+        _ = self.lbl_batch.config(text=t.settings.batch_size)
+        _ = self.chk_offline.config(text=t.settings.offline_mode)
+        _ = self.lbl_sr_mode.config(text=t.settings.sample_rate_mode)
+        _ = self.lbl_conflict.config(text=t.settings.conflict_policy)
+        _ = self.lbl_clipping.config(text=t.settings.clipping_policy)
         _ = self.lbl_speed.config(text=t.settings.speed)
         _ = self.lbl_quality.config(text=t.settings.quality)
 
@@ -574,7 +664,6 @@ class MainWindow(tk.Tk):
             self.out_var.set(norm_d)
             self.settings.output_folder = norm_d
             self._save_settings()
-            self.queue_manager.update_pending_output_dir(norm_d, self.settings.create_subfolder_per_track)
 
     def _on_out_folder_edited(self, event: Any = None) -> None:
         val = self.out_var.get().strip()
@@ -582,13 +671,6 @@ class MainWindow(tk.Tk):
         if norm_d != self.settings.output_folder:
             self.settings.output_folder = norm_d
             self._save_settings()
-            if norm_d:
-                self.queue_manager.update_pending_output_dir(norm_d, self.settings.create_subfolder_per_track)
-
-    def _on_subfolder_toggle(self) -> None:
-        self._save_settings()
-        out_d = self._get_effective_output_dir()
-        self.queue_manager.update_pending_output_dir(out_d, self.settings.create_subfolder_per_track)
 
     def _open_dir_in_explorer(self, folder_str: str) -> None:
         if not folder_str:
@@ -598,10 +680,19 @@ class MainWindow(tk.Tk):
             _ = os.startfile(p)  # type: ignore[attr-defined]
 
     def _save_settings(self) -> None:
-        self.settings.create_subfolder_per_track = self.subfolder_var.get()
         self.settings.device = self.device_var.get()
         self.settings.chunk_size_preset = get_chunk_preset_key(self.chunk_var.get())
         self.settings.overlap = self.overlap_var.get()
+        self.settings.tta = bool(self.tta_var.get())
+        try:
+            self.settings.batch_size = max(1, min(16, int(self.batch_var.get())))
+        except ValueError:
+            self.settings.batch_size = 1
+            self.batch_var.set("1")
+        self.settings.offline_mode = bool(self.offline_var.get())
+        self.settings.sample_rate_mode = self.sr_mode_var.get()
+        self.settings.conflict_policy = self.conflict_var.get()
+        self.settings.clipping_policy = self.clipping_var.get()
         self.settings.export_format = self.format_var.get()
         try:
             old_limit = self.settings.vram_limit
@@ -620,26 +711,84 @@ class MainWindow(tk.Tk):
     # Model Card
     # ------------------------------------------------------------------
 
+    def _pick_default_model_id(self) -> str:
+        all_models = self.model_manager.get_all_models()
+        installed = next((m.id for m in all_models if m.installed), None)
+        if installed:
+            return installed
+        for preferred in ("roformer-model-bs-roformer-sw-by-jarredou", "demucs.htdemucs"):
+            spec = self.model_manager.get_model_spec(preferred)
+            if spec is not None:
+                return spec.id
+        return all_models[0].id if all_models else ""
+
+    def _schedule_installed_status_refresh(self) -> None:
+        """Runs heavy SHA-256 weight verification off the Tk thread and updates UI via _safe_after."""
+        with self._status_refresh_lock:
+            if self._closing:
+                return
+            if self._status_refresh_inflight:
+                self._status_refresh_rerun = True
+                return
+            self._status_refresh_inflight = True
+
+        def _worker() -> None:
+            try:
+                while True:
+                    self.model_manager.refresh_installed_status()
+                    self._safe_after(0, self._update_model_card)
+                    with self._status_refresh_lock:
+                        if self._closing or not self._status_refresh_rerun:
+                            self._status_refresh_inflight = False
+                            return
+                        self._status_refresh_rerun = False
+            except Exception:
+                with self._status_refresh_lock:
+                    self._status_refresh_inflight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _change_model(self) -> None:
-        self.model_manager.refresh_installed_status()
+        self._schedule_installed_status_refresh()
         dlg = ModelSelectorDialog(self, self.model_manager, self.settings.selected_model)
-        self.wait_window(dlg)
-        if dlg.selected_model_id != self.settings.selected_model:
+        self._open_selector_dlg = dlg
+        try:
+            self.wait_window(dlg)
+        finally:
+            self._open_selector_dlg = None
+        if dlg.active_model_removed and self.model_manager.get_model_spec(dlg.selected_model_id) is None:
+            self.settings.selected_model = self._pick_default_model_id()
+            self._save_settings()
+            self._update_model_card()
+        elif dlg.selected_model_id != self.settings.selected_model:
             self.settings.selected_model = dlg.selected_model_id
             self._save_settings()
             self._update_model_card()
-            self.queue_manager.update_pending_model(self.settings.selected_model)
             if not self.queue_manager.is_running:
                 has_pending = any(j.status == JobStatus.PENDING for j in self.queue_manager.jobs)
                 if not has_pending and self.settings.input_folder and Path(self.settings.input_folder).is_dir():
                     self._scan_folder_into_queue(self.settings.input_folder, clear_existing=True)
 
+    def _update_architecture_controls(self) -> None:
+        """Enables only controls actually supported by the selected model's parameter schema."""
+        spec = self.model_manager.get_model_spec(self.settings.selected_model) if self.settings.selected_model else None
+        schema: Mapping[str, object] = spec.parameter_schema if spec is not None else {}
+        roformer_active = "chunk_preset" in schema
+        _ = self.chunk_combo.config(state="readonly" if roformer_active else "disabled")
+        _ = self.overlap_scale.config(state="normal" if roformer_active else "disabled")
+        _ = self.chk_tta.config(state="normal" if "tta" in schema else "disabled")
+        _ = self.batch_combo.config(state="readonly" if "batch_size" in schema else "disabled")
+
     def _update_model_card(self) -> None:
+        dlg = getattr(self, "_open_selector_dlg", None)
+        if dlg is not None:
+            dlg.refresh_statuses()
         t = get_translations()
         model: ModelMetadata | None = self.model_manager.get_model(self.settings.selected_model)
         if model:
             self.model_title_var.set(model.name)
-            self.badge_category_var.set(f"{t.model.category_prefix} [{model.category.upper()}]")
+            arch_tag = f"  ({model.architecture})" if model.architecture else ""
+            self.badge_category_var.set(f"{t.model.category_prefix} [{model.category}]{arch_tag}")
             stems_str = ", ".join(model.stems)
             self.badge_stems_var.set(f"{t.model.stems_prefix} {stems_str}")
             if model.installed:
@@ -658,20 +807,27 @@ class MainWindow(tk.Tk):
             self.badge_category_var.set("")
             self.badge_stems_var.set("")
             self.badge_status_var.set("")
+        self._update_architecture_controls()
 
     # ------------------------------------------------------------------
     # Queue Management & Actions
     # ------------------------------------------------------------------
 
-    def _enqueue_file_async(self, input_file: str, base_out: str) -> None:
+    def _enqueue_file_async(self, input_file: str, base_out: str) -> bool:
         """Captures current UI settings and prepares an immutable JobRequestSnapshot off the Tk thread."""
         model_id = self.settings.selected_model
-        meta = self.model_manager.get_model(model_id)
-        spec = build_legacy_bs_roformer_spec(model_id, meta)
-        raw_opts: dict[str, object] = {
-            "chunk_preset": normalize_bs_roformer_chunk_preset(self.settings.chunk_size_preset),
-            "roformer_overlap": max(1, min(16, int(self.settings.overlap))),
-        }
+        spec = self.model_manager.get_model_spec(model_id) if model_id else None
+        if spec is None:
+            t = get_translations()
+            _ = messagebox.showwarning(t.model.frame_title, t.model.err_no_model_selected)
+            return False
+        raw_opts = build_raw_options_for_spec(
+            spec,
+            chunk_size_preset=self.settings.chunk_size_preset,
+            overlap=int(self.settings.overlap),
+            tta=bool(self.settings.tta),
+            batch_size=int(self.settings.batch_size),
+        )
         try:
             dev_enum = InferenceDevice(self.settings.device)
         except ValueError:
@@ -680,6 +836,18 @@ class MainWindow(tk.Tk):
             fmt_enum = AudioExportFormat(self.settings.export_format)
         except ValueError:
             fmt_enum = AudioExportFormat.WAV_32_FLOAT
+        try:
+            sr_enum = SampleRateMode(self.settings.sample_rate_mode)
+        except ValueError:
+            sr_enum = SampleRateMode.MODEL_NATIVE
+        try:
+            conflict_enum = ConflictPolicy(self.settings.conflict_policy)
+        except ValueError:
+            conflict_enum = ConflictPolicy.NEW_RUN_DIR
+        try:
+            clipping_enum = ClippingPolicy(self.settings.clipping_policy)
+        except ValueError:
+            clipping_enum = ClippingPolicy.WARN_ONLY
 
         _ = self.queue_manager.enqueue_async(
             input_file=input_file,
@@ -689,15 +857,16 @@ class MainWindow(tk.Tk):
                 requested_device=dev_enum,
                 vram_limit_gb=max(0.0, float(self.settings.vram_limit)),
             ),
-            artifact_policy=ArtifactPolicy(offline_mode=False),
+            artifact_policy=ArtifactPolicy(offline_mode=bool(self.settings.offline_mode)),
             export_policy=ExportPolicy(
                 format=fmt_enum,
-                sample_rate_mode=SampleRateMode.MODEL_NATIVE,
-                conflict_policy=ConflictPolicy.NEW_RUN_DIR,
-                clipping_policy=ClippingPolicy.WARN_ONLY,
+                sample_rate_mode=sr_enum,
+                conflict_policy=conflict_enum,
+                clipping_policy=clipping_enum,
             ),
             base_output_dir=base_out,
         )
+        return True
 
     def _on_add_files_clicked(self) -> None:
         t = get_translations()
@@ -713,7 +882,8 @@ class MainWindow(tk.Tk):
         if files:
             out_d = self._get_effective_output_dir()
             for f in files:
-                self._enqueue_file_async(f, out_d)
+                if not self._enqueue_file_async(f, out_d):
+                    break
 
     def _on_paths_dropped(self, paths: list[str]) -> None:
         audio_files: list[str] = []
@@ -732,7 +902,8 @@ class MainWindow(tk.Tk):
         for f in audio_files:
             if f in existing_files:
                 continue
-            self._enqueue_file_async(f, out_d)
+            if not self._enqueue_file_async(f, out_d):
+                break
             existing_files.add(f)
 
     def _get_effective_output_dir(self) -> str:
@@ -766,7 +937,8 @@ class MainWindow(tk.Tk):
             if f in existing_files:
                 continue
 
-            self._enqueue_file_async(f, out_d)
+            if not self._enqueue_file_async(f, out_d):
+                break
             existing_files.add(f)
 
     def _show_help(self) -> None:
@@ -814,13 +986,14 @@ class MainWindow(tk.Tk):
     def _on_job_updated(self, job: Job) -> None:
         self.queue_panel.update_job(job)
         self._update_start_button()
-        if job.status in (JobStatus.FINISHED, JobStatus.PROCESSING):
-            self.model_manager.refresh_installed_status()
-            self._update_model_card()
+        if job.status == JobStatus.FINISHED:
+            self._schedule_installed_status_refresh()
         if not self.queue_manager.is_running:
             t = get_translations()
             self.status_var.set(t.queue.ready)
 
     def destroy(self) -> None:
+        with self._status_refresh_lock:
+            self._closing = True
         self.queue_manager.stop()
         super().destroy()

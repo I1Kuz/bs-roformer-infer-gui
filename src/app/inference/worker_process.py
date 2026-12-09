@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast, final
 
@@ -27,7 +27,8 @@ if str(_src_dir) not in sys.path:
 
 from app.core.validation import ContractValidationError
 from app.inference.adapters import BackendAdapter, create_adapter
-from app.inference.adapters.bs_roformer import AdapterError, resolve_bs_roformer_chunk_size
+from app.inference.adapters.base import AdapterError
+from app.inference.adapters.pymss_adapter import resolve_roformer_chunk_size
 from app.inference.artifacts import ArtifactError, ArtifactStore
 from app.inference.audio_pipeline import AudioPipeline, PipelineError
 from app.inference.contracts import (
@@ -47,7 +48,7 @@ from app.inference.contracts import (
     StageEventPayload,
     validate_ipc_envelope,
 )
-from app.inference.options import build_typed_options
+from app.inference.options import DemucsOptions, build_typed_options
 from app.inference.protocol import WorkerCommand, WorkerEventType
 
 # Ensure ffmpeg.exe (which sits next to python.exe) is in PATH
@@ -55,8 +56,8 @@ os.environ["PATH"] += os.pathsep + os.path.dirname(sys.executable)
 
 
 def _resolve_chunk_size(config: Any, preset: str, vram_limit: float) -> int:  # pyright: ignore[reportUnusedFunction]
-    """Compatibility alias used by existing chunk-preset unit tests."""
-    return resolve_bs_roformer_chunk_size(config, preset, vram_limit)
+    """Compatibility alias used by chunk-preset unit tests."""
+    return resolve_roformer_chunk_size(config, preset, vram_limit)
 
 
 @dataclass
@@ -83,10 +84,8 @@ class SessionState:
 
 def _get_backend_runtime_version(backend_id: str) -> str:
     pkg_map = {
-        "bs_roformer_infer": "bs-roformer-infer",
+        "pymss_engine": "pymss",
         "demucs_infer": "demucs-infer",
-        "openunmix_native": "openunmix",
-        "pymss_core": "pymss-core",
     }
     pkg = pkg_map.get(backend_id, backend_id)
     try:
@@ -98,10 +97,8 @@ def _get_backend_runtime_version(backend_id: str) -> str:
 def _probe_backends() -> tuple[tuple[str, ...], dict[str, str]]:
     """Lightweight backend module presence check (no torch import or weights load)."""
     probes = (
-        ("bs_roformer_infer", "bs_roformer"),
+        ("pymss_engine", "pymss"),
         ("demucs_infer", "demucs_infer"),
-        ("openunmix_native", "openunmix"),
-        ("pymss_core", "pymss_core"),
     )
     available: list[str] = []
     unavailable: dict[str, str] = {}
@@ -507,8 +504,10 @@ def _handle_infer(
             resolved_options = dict(snapshot.model_options)
             precision = "fp16" if session.resolved_device.startswith("cuda") else "fp32"
 
-        raw_seed = snapshot.model_options.get("seed")
+        raw_seed = resolved_options.get("seed", snapshot.model_options.get("seed"))
         seed = int(raw_seed) if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) else None
+        if isinstance(typed_options, DemucsOptions) and typed_options.seed != seed:
+            typed_options = replace(typed_options, seed=seed)
 
         def _on_progress(stage: str, prog: float, text: str) -> None:
             with contextlib.suppress(Exception):
@@ -633,31 +632,6 @@ def _handle_infer(
 # ---------------------------------------------------------------------------
 
 
-def handle_registry() -> None:
-    import bs_roformer
-    from bs_roformer.download import default_models_dir
-
-    registry_list: list[dict[str, Any]] = []
-    mdir = default_models_dir()
-    for category in bs_roformer.MODEL_REGISTRY.categories():
-        for model in bs_roformer.MODEL_REGISTRY.list(category):
-            ckpt_path = mdir / model.slug / model.checkpoint
-            registry_list.append(
-                {
-                    "id": model.slug,
-                    "name": model.name,
-                    "category": category,
-                    "stems": model.default_sources,
-                    "checkpoint": model.checkpoint,
-                    "installed": ckpt_path.exists(),
-                }
-            )
-
-    _ = sys.stdout.write(json.dumps({"status": "success", "data": registry_list}) + "\n")
-    _ = sys.stdout.flush()
-    sys.exit(0)
-
-
 def handle_serve(generation_id: int) -> None:
     real_stdout = sys.stdout
     original_stderr = sys.stderr
@@ -754,15 +728,12 @@ def handle_serve(generation_id: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    _ = parser.add_argument("--registry", action="store_true", help="Print registry as JSON and exit")
     _ = parser.add_argument("--serve", action="store_true", help="Start IPC v1 JSON server over stdio")
     _ = parser.add_argument("--generation", type=int, default=0, help="Worker generation identifier")
 
     args = parser.parse_args()
 
-    if args.registry:
-        handle_registry()
-    elif args.serve:
+    if args.serve:
         handle_serve(int(args.generation))
     else:
         _ = sys.stdout.write(json.dumps({"error": "No action specified"}) + "\n")

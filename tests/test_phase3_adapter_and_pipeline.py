@@ -14,20 +14,19 @@ import soundfile as sf
 import soxr
 import torch
 import yaml
-from bs_roformer.inference import SafeLoaderWithTuple
-from bs_roformer.utils import demix_track, get_model_from_config
-from ml_collections import ConfigDict
+from pymss import MSSeparator
+from pymss_core import get_model_from_config
 
 from app.inference import audio_pipeline
 from app.inference.adapters import (
     AdapterError,
-    BsRoformerAdapter,
     ModelCapabilities,
     ProgressCallback,
+    PyMSSAdapter,
     RawSeparationOutput,
     ResolvedArtifacts,
 )
-from app.inference.adapters.bs_roformer import SafeModelWrapper, resolve_stem_mapping
+from app.inference.adapters.base import resolve_stem_mapping
 from app.inference.artifacts import ArtifactError, ArtifactStore
 from app.inference.audio_pipeline import AudioPipeline, PipelineError
 from app.inference.contracts import (
@@ -67,10 +66,17 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _build_roformer_test_assets(base_dir: Path) -> tuple[Path, Path, ConfigDict]:
-    """Creates a tiny deterministic real BSRoformer model checkpoint and YAML config."""
+def _build_roformer_test_assets(base_dir: Path) -> tuple[Path, Path, dict[str, Any]]:
+    """Creates a tiny deterministic real BSRoformer model checkpoint and YAML config for PyMSS."""
     torch.manual_seed(42)
     cfg_dict: dict[str, Any] = {
+        "audio": {
+            "chunk_size": 256,
+            "hop_length": 8,
+            "n_fft": 16,
+            "win_length": 16,
+            "sample_rate": 44100,
+        },
         "model": {
             "dim": 16,
             "depth": 1,
@@ -94,15 +100,15 @@ def _build_roformer_test_assets(base_dir: Path) -> tuple[Path, Path, ConfigDict]
             "chunk_size": 256,
             "num_overlap": 2,
             "dim_t": 32,
+            "batch_size": 1,
         },
     }
-    config = ConfigDict(cfg_dict)
-    model = get_model_from_config("bs_roformer", config)
     ckpt_path = base_dir / "tiny_bs_roformer.ckpt"
     cfg_path = base_dir / "tiny_bs_roformer.yaml"
-    torch.save(model.state_dict(), ckpt_path)
     _ = cfg_path.write_text(yaml.safe_dump(cfg_dict, sort_keys=False), encoding="utf-8")
-    return ckpt_path, cfg_path, config
+    model, _ = get_model_from_config("bs_roformer", str(cfg_path))
+    torch.save(model.state_dict(), ckpt_path)
+    return ckpt_path, cfg_path, cfg_dict
 
 
 def _make_roformer_spec(
@@ -144,7 +150,7 @@ def _make_roformer_spec(
         revision=revision,
         name="Test Model",
         architecture="bs_roformer",
-        backend_id="bs_roformer_infer",
+        backend_id="pymss_engine",
         source=source,
         integrity_level=IntegrityLevel.SHA256,
         stems=stems,
@@ -190,7 +196,7 @@ def _make_roformer_spec(
 class _DeterministicMockAdapter:
     """Mock BackendAdapter returning caller-defined outputs to isolate AudioPipeline transforms."""
 
-    backend_id: str = "bs_roformer_infer"
+    backend_id: str = "pymss_engine"
     supported_architectures: frozenset[str] = frozenset({"bs_roformer"})
 
     def __init__(self, transform_fn: Any) -> None:
@@ -282,18 +288,23 @@ def test_phase3a_bs_roformer_adapter_1to1_equivalence_and_lifecycle(tmp_path: Pa
     mix_decoded, sr_decoded = sf.read(in_wav, dtype="float32", always_2d=True)
     assert sr_decoded == 44100
 
-    # Reference output directly via legacy demix_track path
-    with open(cfg_path, encoding="utf-8") as fh:
-        ref_cfg = ConfigDict(dict(yaml.load(fh, Loader=SafeLoaderWithTuple)))
-    ref_model = get_model_from_config("bs_roformer", ref_cfg)
-    _ = ref_model.load_state_dict(torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True))
-    _ = ref_model.eval()
-    ref_res, _ = demix_track(ref_cfg, ref_model, torch.tensor(mix_decoded.T, dtype=torch.float32), torch.device("cpu"), None)
-    ref_vocals = np.asarray(ref_res["vocals"].T, dtype=np.float32)
+    # Reference output directly via PyMSS MSSeparator
+    ref_sep = MSSeparator(
+        model_type="bs_roformer",
+        model_path=str(ckpt_path),
+        config_path=str(cfg_path),
+        device="cpu",
+        inference_params={"use_amp": False, "normalize": False, "standardize": False, "batch_size": 1},
+    )
+    try:
+        ref_res = ref_sep.separate(np.ascontiguousarray(mix_decoded.T, dtype=np.float32), pbar=False, stems=["vocals"])
+        ref_vocals = np.asarray(ref_res["vocals"], dtype=np.float32)
+    finally:
+        ref_sep.close()
     ref_instrumental = (mix_decoded - ref_vocals).astype(np.float32)
 
     # Adapter + AudioPipeline output (WAV 32-bit float, 1:1 no resampling)
-    adapter = BsRoformerAdapter()
+    adapter = PyMSSAdapter()
     assert adapter.state == AdapterState.UNLOADED
     opts = RoFormerOptions(chunk_preset="big", roformer_overlap=2)
     adapter.validate(spec, opts, resolved)
@@ -354,8 +365,8 @@ def test_phase3a_bs_roformer_adapter_1to1_equivalence_and_lifecycle(tmp_path: Pa
 
     # Poisoned state on runtime failure + idempotent unload
     adapter.load(spec, resolved, "cpu", 0.0, opts, lambda _s, _p, _t: None)
-    adapter._model = None  # force runtime failure inside demix_track? wait: trigger error via raising inner model
-    adapter._model = lambda _x: (_ for _ in ()).throw(RuntimeError("CUDA out of memory"))  # type: ignore[assignment]
+    assert adapter._sep is not None  # pyright: ignore[reportPrivateUsage]
+    adapter._sep.separate = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("CUDA out of memory"))  # type: ignore[method-assign]
     with pytest.raises(AdapterError) as exc_oom:
         _ = adapter.separate(mix_decoded[:256], 44100, opts, lambda _s, _p, _t: None)
     assert exc_oom.value.code == "CUDA_OOM"
@@ -808,13 +819,13 @@ def test_phase3_small_big_auto_history_independence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reproduces Small -> Big -> Auto on one adapter and verifies bit-exact parity with fresh instances."""
-    import bs_roformer.utils as br_utils
-
     assets_dir = tmp_path / "assets_hist"
     assets_dir.mkdir()
     ckpt_path, cfg_path, cfg_obj = _build_roformer_test_assets(assets_dir)
     # Use classic 512 hop / 588800 native chunk_size in config so Big=588800 vs Small=352768
     cfg_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg_raw["audio"]["hop_length"] = 512
+    cfg_raw["audio"]["chunk_size"] = 588800
     cfg_raw["model"]["stft_hop_length"] = 512
     cfg_raw["inference"]["chunk_size"] = 588800
     cfg_raw["inference"]["dim_t"] = 588800 // 512
@@ -835,17 +846,17 @@ def test_phase3_small_big_auto_history_independence(
 
     recorded_chunks: list[int] = []
 
-    def _spy_demix(cfg: Any, _model: Any, mixture: torch.Tensor, _device: Any, _t: Any) -> tuple[dict[str, np.ndarray], None]:
-        c_val = int(cfg.inference.chunk_size)
+    def _spy_separate(self_sep: Any, mix: np.ndarray, **_kwargs: Any) -> dict[str, np.ndarray]:
+        c_val = int(self_sep.config.audio.chunk_size)
         recorded_chunks.append(c_val)
         # Deterministic output dependent on effective chunk_size so any leak shows up in audio too
-        out = (mixture.cpu().numpy() * np.float32(c_val / 1_000_000.0)).astype(np.float32)
-        return {"vocals": out}, None
+        out = (mix.T * np.float32(c_val / 1_000_000.0)).astype(np.float32)
+        return {"vocals": out}
 
-    monkeypatch.setattr(br_utils, "demix_track", _spy_demix)
+    monkeypatch.setattr(MSSeparator, "separate", _spy_separate)
     audio = np.full((640, 2), 0.2, dtype=np.float32)
 
-    reused_adapter = BsRoformerAdapter()
+    reused_adapter = PyMSSAdapter()
     reused_adapter.load(spec, resolved, "cpu", 0.0, RoFormerOptions("auto", 2), lambda _s, _p, _t: None)
 
     opts_small = RoFormerOptions(chunk_preset="small", roformer_overlap=2)
@@ -854,7 +865,7 @@ def test_phase3_small_big_auto_history_independence(
 
     # Big BEFORE Small == 588800
     res_big_before, _ = reused_adapter.resolve_runtime_options(opts_big)
-    assert res_big_before["chunk_samples"] == 588800
+    assert res_big_before["effective_chunk_size"] == 588800
 
     seq_outs: list[np.ndarray] = []
     for opt in (opts_small, opts_big, opts_auto):
@@ -863,15 +874,16 @@ def test_phase3_small_big_auto_history_independence(
 
     # Big AFTER Small MUST still be 588800 (base_config never mutated!)
     res_big_after, _ = reused_adapter.resolve_runtime_options(opts_big)
-    assert res_big_after["chunk_samples"] == 588800
+    assert res_big_after["effective_chunk_size"] == 588800
     assert recorded_chunks[:3] == [352768, 588800, 588800]
 
     # Compare against 3 completely fresh adapter instances
     fresh_outs: list[np.ndarray] = []
     for opt in (opts_small, opts_big, opts_auto):
-        fresh = BsRoformerAdapter()
+        fresh = PyMSSAdapter()
         fresh.load(spec, resolved, "cpu", 0.0, opt, lambda _s, _p, _t: None)
         fresh_outs.append(fresh.separate(audio, 44100, opt, lambda _s, _p, _t: None).stems["vocals"])
+        fresh.unload()
 
     for reused_arr, fresh_arr in zip(seq_outs, fresh_outs, strict=True):
         assert float(np.max(np.abs(reused_arr - fresh_arr))) == 0.0
@@ -882,8 +894,6 @@ def test_phase3_reject_arbitrary_stem_rename_and_allow_explicit_aliases(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import bs_roformer.utils as br_utils
-
     assets_dir = tmp_path / "assets_stems"
     assets_dir.mkdir()
     ckpt_path, cfg_path, _ = _build_roformer_test_assets(assets_dir)
@@ -902,12 +912,12 @@ def test_phase3_reject_arbitrary_stem_rename_and_allow_explicit_aliases(
     opts = RoFormerOptions(chunk_preset="big", roformer_overlap=2)
 
     # 1. Runtime res_dict returns unexpected 'drums' when spec expects 'vocals' -> must fail STEM_SET_MISMATCH (no rename)
-    adapter = BsRoformerAdapter()
+    adapter = PyMSSAdapter()
     adapter.load(spec, resolved, "cpu", 0.0, opts, lambda _s, _p, _t: None)
     monkeypatch.setattr(
-        br_utils,
-        "demix_track",
-        lambda _c, _m, mix, _d, _t: ({"drums": mix.cpu().numpy()}, None),
+        MSSeparator,
+        "separate",
+        lambda _self, mix, **_kw: {"drums": mix.T},
     )
     with pytest.raises(AdapterError) as exc_sep:
         _ = adapter.separate(np.full((300, 2), 0.1, dtype=np.float32), 44100, opts, lambda _s, _p, _t: None)
@@ -924,7 +934,7 @@ def test_phase3_reject_arbitrary_stem_rename_and_allow_explicit_aliases(
     bad_cfg["training"]["target_instrument"] = "drums"
     bad_cfg_path = assets_dir / "bad_target.yaml"
     _ = bad_cfg_path.write_text(yaml.safe_dump(bad_cfg, sort_keys=False), encoding="utf-8")
-    adapter_bad = BsRoformerAdapter()
+    adapter_bad = PyMSSAdapter()
     with pytest.raises(AdapterError) as exc_load:
         adapter_bad.load(
             spec,
@@ -943,7 +953,7 @@ def test_phase3_reject_arbitrary_stem_rename_and_allow_explicit_aliases(
     alias_cfg["training"]["target_instrument"] = "Vocals"
     alias_cfg_path = assets_dir / "alias_target.yaml"
     _ = alias_cfg_path.write_text(yaml.safe_dump(alias_cfg, sort_keys=False), encoding="utf-8")
-    adapter_ok = BsRoformerAdapter()
+    adapter_ok = PyMSSAdapter()
     adapter_ok.load(
         spec,
         ResolvedArtifacts(files_by_role={"weights": (ckpt_path,), "config": (alias_cfg_path,)}, primary_weights=ckpt_path, config_file=alias_cfg_path),
@@ -953,9 +963,9 @@ def test_phase3_reject_arbitrary_stem_rename_and_allow_explicit_aliases(
         lambda _s, _p, _t: None,
     )
     monkeypatch.setattr(
-        br_utils,
-        "demix_track",
-        lambda _c, _m, mix, _d, _t: ({"Vocals": mix.cpu().numpy()}, None),
+        MSSeparator,
+        "separate",
+        lambda _self, mix, **_kw: {"Vocals": mix.T},
     )
     out = adapter_ok.separate(np.full((300, 2), 0.1, dtype=np.float32), 44100, opts, lambda _s, _p, _t: None)
     assert set(out.stems.keys()) == {"vocals"}
@@ -1105,11 +1115,11 @@ def test_phase3_precision_enforcement_and_rejection(
         assert reply_msgs[0]["error"]["code"] == "UNSUPPORTED_PRECISION"
         assert session.adapter is None
 
-    # 2. CUDA rejects unsupported bf16 (BSRoformer view_as_complex does not support bf16) and enforces fp32 vs fp16
+    # 2. CUDA rejects unsupported bf16 (pymss CUDA autocast only supports fp16/fp32) and enforces fp32 vs fp16
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     resolved = ResolvedArtifacts(files_by_role={"weights": (ckpt_path,), "config": (cfg_path,)}, primary_weights=ckpt_path, config_file=cfg_path)
     opts = RoFormerOptions(chunk_preset="big", roformer_overlap=2)
-    adapter = BsRoformerAdapter()
+    adapter = PyMSSAdapter()
     with pytest.raises(AdapterError) as exc_bf16:
         adapter.load(spec, resolved, "cuda:0", 0.0, opts, lambda _s, _p, _t: None, precision="bf16")
     assert exc_bf16.value.code == "UNSUPPORTED_PRECISION"
@@ -1124,45 +1134,26 @@ def test_phase3_precision_enforcement_and_rejection(
         else orig_module_to(self, dev, *a, **kw),
     )
 
-    adapter_fp32 = BsRoformerAdapter()
+    adapter_fp32 = PyMSSAdapter()
     adapter_fp32.load(spec, resolved, "cuda:0", 0.0, opts, lambda _s, _p, _t: None, precision="fp32")
     assert adapter_fp32.resolved_precision == "fp32"
     _, prec_fp32 = adapter_fp32.resolve_runtime_options(opts)
     assert prec_fp32 == "fp32"
+    assert adapter_fp32._use_amp is False  # pyright: ignore[reportPrivateUsage]
+    adapter_fp32.unload()
 
-    adapter_fp16 = BsRoformerAdapter()
+    adapter_fp16 = PyMSSAdapter()
     adapter_fp16.load(spec, resolved, "cuda:0", 0.0, opts, lambda _s, _p, _t: None, precision="fp16")
     assert adapter_fp16.resolved_precision == "fp16"
     _, prec_fp16 = adapter_fp16.resolve_runtime_options(opts)
     assert prec_fp16 == "fp16"
-
-    # Verify SafeModelWrapper applies explicit torch.amp.autocast settings (overriding outer CUDA autocast)
-    observed_autocast: list[tuple[bool, Any, torch.dtype]] = []
-
-    class _FakeAmpCtx:
-        def __init__(self, _dev: str, enabled: bool = True, dtype: Any = None) -> None:
-            self.enabled: bool = enabled
-            self.dtype: Any = dtype
-
-        def __enter__(self) -> None:
-            observed_autocast.append((self.enabled, self.dtype, torch.float32))
-
-        def __exit__(self, *_args: Any) -> None:
-            pass
-
-    monkeypatch.setattr(torch.amp, "autocast", _FakeAmpCtx)
-    dummy_in = torch.zeros((1, 2, 16), dtype=torch.float16)
-    wrapper_fp32 = SafeModelWrapper(lambda p: p, device_type="cuda", precision="fp32")
-    _ = wrapper_fp32(dummy_in)
-    wrapper_fp16 = SafeModelWrapper(lambda p: p, device_type="cuda", precision="fp16")
-    _ = wrapper_fp16(dummy_in)
-    assert observed_autocast[0][0] is False  # autocast disabled for fp32
-    assert observed_autocast[1][0] is True and observed_autocast[1][1] == torch.float16
+    assert adapter_fp16._use_amp is True  # pyright: ignore[reportPrivateUsage]
+    adapter_fp16.unload()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
 def test_phase3_real_cuda_precision_execution(tmp_path: Path) -> None:
-    """Exercises real CUDA GPU inference via demix_track verifying actual active autocast state for fp32/fp16 and bf16 rejection."""
+    """Exercises real CUDA GPU inference via PyMSSAdapter verifying active autocast state for fp32/fp16 and bf16 rejection."""
     assets_dir = tmp_path / "assets_cuda_real"
     assets_dir.mkdir()
     ckpt_path, cfg_path, _ = _build_roformer_test_assets(assets_dir)
@@ -1180,21 +1171,22 @@ def test_phase3_real_cuda_precision_execution(tmp_path: Path) -> None:
     opts = RoFormerOptions(chunk_preset="big", roformer_overlap=2)
     audio = np.full((320, 2), 0.15, dtype=np.float32)
 
-    adapter_bf16 = BsRoformerAdapter()
+    adapter_bf16 = PyMSSAdapter()
     with pytest.raises(AdapterError) as exc_bf16:
         adapter_bf16.load(spec, resolved, "cuda:0", 0.0, opts, lambda _s, _p, _t: None, precision="bf16")
     assert exc_bf16.value.code == "UNSUPPORTED_PRECISION"
 
     for req_prec in ("fp32", "fp16"):
-        adapter = BsRoformerAdapter()
+        adapter = PyMSSAdapter()
         try:
             adapter.load(spec, resolved, "cuda:0", 0.0, opts, lambda _s, _p, _t: None, precision=req_prec)
             assert adapter.resolved_device == "cuda:0"
             assert adapter.resolved_precision == req_prec
 
             seen_states: list[tuple[bool, torch.dtype]] = []
-            model_obj = adapter._model  # pyright: ignore[reportPrivateUsage]
-            assert model_obj is not None
+            sep_obj = adapter._sep  # pyright: ignore[reportPrivateUsage]
+            assert sep_obj is not None and getattr(sep_obj, "model", None) is not None
+            model_obj = sep_obj.model
             handle = model_obj.register_forward_pre_hook(
                 lambda _m, _inp, states=seen_states: states.append(
                     (bool(torch.is_autocast_enabled("cuda")), torch.get_autocast_dtype("cuda"))

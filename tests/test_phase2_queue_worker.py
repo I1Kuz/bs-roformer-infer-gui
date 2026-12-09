@@ -157,7 +157,7 @@ def main() -> None:
         None,
         None,
         "ready",
-        ReadyEventPayload(available_backends=("bs_roformer_infer",), unavailable_backends={}).to_dict(),
+        ReadyEventPayload(available_backends=("pymss_engine",), unavailable_backends={}).to_dict(),
     )
 
     grandchild_proc = None
@@ -327,7 +327,7 @@ def test_phase2_real_worker_process_ready_and_ipc_exchange() -> None:
         assert client.start() is True
         assert client.generation_id == 1
         assert client.ready_payload is not None
-        assert "bs_roformer_infer" in client.ready_payload.available_backends
+        assert "pymss_engine" in client.ready_payload.available_backends
         assert any(e.event == "ready" and e.generation_id == 1 for e in events)
 
         # Send real IPC v1 LOAD command in offline_mode for uncached model -> structured ARTIFACT_OFFLINE_MISSING error
@@ -986,27 +986,90 @@ def test_phase2_offline_mode_partial_cache_never_calls_downloader(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import bs_roformer
-    import bs_roformer.download as br_dl
+    import hashlib
+    import urllib.request
 
-    entry = br_dl.MODEL_REGISTRY.list()[0]
-    models_root = tmp_path / "models_cache"
-    model_dir = models_root / entry.slug
+    from app.inference.artifacts import ArtifactStore
+    from app.models.contracts import (
+        SCHEMA_VERSION,
+        ArtifactSpec,
+        AudioContractSpec,
+        DeviceSupportSpec,
+        IntegrityLevel,
+        ModelPresetSpec,
+        ModelSource,
+        ModelSpec,
+        ParameterFieldSpec,
+    )
+
+    ckpt_bytes = b"FAKE_CKPT_BYTES"
+    ckpt_sha = hashlib.sha256(ckpt_bytes).hexdigest()
+    legacy_root = tmp_path / "legacy_cache"
+    slug = "partial-cache-roformer"
+    model_dir = legacy_root / slug
     model_dir.mkdir(parents=True, exist_ok=True)
-    # Populate checkpoint ONLY — config is intentionally missing (partial cache)
-    _ = (model_dir / entry.checkpoint).write_bytes(b"FAKE_CKPT_BYTES")
-
-    monkeypatch.setenv("BS_ROFORMER_MODELS_PATH", str(models_root))
+    # Populate weights ONLY — config is intentionally missing (partial cache)
+    _ = (model_dir / "model.ckpt").write_bytes(ckpt_bytes)
 
     def _forbid_network(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("Downloader/network function must never be called when offline_mode=True")
 
-    monkeypatch.setattr(bs_roformer, "ensure_model_assets", _forbid_network)
-    monkeypatch.setattr(br_dl, "ensure_model_assets", _forbid_network)
-    monkeypatch.setattr(br_dl, "_download_config", _forbid_network)
-    monkeypatch.setattr(br_dl, "_download_checkpoint", _forbid_network)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
 
-    spec = build_legacy_bs_roformer_spec(entry.slug)
+    spec = ModelSpec(
+        schema_version=SCHEMA_VERSION,
+        id=f"dynamic.pymss_engine.{slug}",
+        revision="dynamic-1234abcd",
+        name="Partial Cache RoFormer",
+        architecture="bs_roformer",
+        backend_id="pymss_engine",
+        source=ModelSource.BACKEND_DYNAMIC,
+        integrity_level=IntegrityLevel.SIZE_ONLY,
+        stems=("vocals",),
+        derived_outputs=(),
+        audio_contract=AudioContractSpec(
+            native_sample_rate=44100,
+            canonical_channels=2,
+            supported_channels=("mono", "stereo"),
+            stereo_to_mono_policy="average",
+            length_tolerance_samples=512,
+        ),
+        device_support=DeviceSupportSpec(supports_cuda=True, supports_cpu=True),
+        parameter_schema={
+            "chunk_preset": ParameterFieldSpec(
+                type="enum",
+                unit="preset",
+                default="auto",
+                enum=("auto", "small", "medium", "big", "huge"),
+            ),
+            "roformer_overlap": ParameterFieldSpec(type="int", unit="steps", default=4, min=1, max=16),
+        },
+        presets=(
+            ModelPresetSpec(id="balanced", label="Balanced", options={"chunk_preset": "auto", "roformer_overlap": 4}),
+        ),
+        measured_benchmarks=(),
+        artifacts=(
+            ArtifactSpec(
+                role="weights",
+                filename="model.ckpt",
+                size_bytes=len(ckpt_bytes),
+                sha256=ckpt_sha,
+                provider="pymss_models",
+                urls=("https://example.invalid/model.ckpt",),
+                required=True,
+            ),
+            ArtifactSpec(
+                role="config",
+                filename="config.yaml",
+                size_bytes=0,
+                sha256=None,
+                provider="pymss_models",
+                urls=("https://example.invalid/config.yaml",),
+                required=True,
+            ),
+        ),
+        legacy_ids=(slug,),
+    )
     req_env: dict[str, object] = {
         "protocol_version": PROTOCOL_VERSION,
         "req_id": "req-offline",
@@ -1023,7 +1086,12 @@ def test_phase2_offline_mode_partial_cache_never_calls_downloader(
 
     fake_stdout = io.StringIO()
     fake_stderr = io.StringIO()
-    session = SessionState(generation_id=1)
+    store = ArtifactStore(
+        managed_root=tmp_path / "managed_store",
+        legacy_cache_dirs=(legacy_root,),
+        downloader=_forbid_network,
+    )
+    session = SessionState(generation_id=1, artifact_store=store)
     pstream = ProgressStream(fake_stderr, fake_stdout, generation_id=1)
     _handle_load(req_env, fake_stdout, session, pstream)
 

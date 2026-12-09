@@ -1,0 +1,308 @@
+[
+  {
+    "schema_version": 1,
+    "id": "demucs.htdemucs",
+    "revision": "1.0.0",
+    "name": "HTDemucs (4-Stem)",
+    "architecture": "htdemucs",
+    "backend_id": "demucs_infer",
+    "source": "builtin",
+    "integrity_level": "sha256",
+    "stems": ["drums", "bass", "other", "vocals"],
+    "derived_outputs": [],
+    "audio_contract": {
+      "native_sample_rate": 44100,
+      "canonical_channels": 2,
+      "supported_channels": ["mono", "stereo"],
+      "stereo_to_mono_policy": "average",
+      "length_tolerance_samples": 0
+    },
+    "device_support": {
+      "supports_cuda": true,
+      "supports_cpu": true,
+      "measured_min_vram_gb": null
+    },
+    "parameter_schema": {
+      "segment_sec": {
+        "type": "float",
+        "unit": "seconds",
+        "default": 7.8,
+        "min": 2.0,
+        "max": 7.8,
+        "enum": null,
+        "requires_reload": false
+      },
+      "demucs_overlap": {
+        "type": "float",
+        "unit": "ratio",
+        "default": 0.25,
+        "min": 0.05,
+        "max": 0.75,
+        "enum": null,
+        "requires_reload": false
+      },
+      "shifts": {
+        "type": "int",
+        "unit": "count",
+        "default": 1,
+        "min": 0,
+        "max": 10,
+        "enum": null,
+        "requires_reload": false
+      },
+      "seed": {
+        "type": "int",
+        "unit": "seed",
+        "default": null,
+        "min": 0,
+        "max": 2147483647,
+        "enum": null,
+        "requires_reload": false,
+        "nullable": true
+      }
+    },
+    "presets": [
+      {
+        "id": "fast",
+        "label": "Fast",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.1, "shifts": 0 }
+      },
+      {
+        "id": "balanced",
+        "label": "Balanced",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.25, "shifts": 1 }
+      },
+      {
+        "id": "quality",
+        "label": "Quality",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.25, "shifts": 4 }
+      }
+    ],
+    "measured_benchmarks": [],
+    "artifacts": [
+      {
+        "role": "weights",
+        "filename": "955717e8-8726e21a.th",
+        "size_bytes": 84141911,
+        "sha256": "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4",
+        "provider": "direct_url",
+        "urls": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th"],
+        "required": true
+      }
+    ],
+    "legacy_ids": ["htdemucs"]
+  },
+  {
+    "schema_version": 1,
+    "id": "demucs.htdemucs_6s",
+    "revision": "1.0.0",
+    "name": "HTDemucs 6-Stem",
+    "architecture": "htdemucs_6s",
+    "backend_id": "demucs_infer",
+    "source": "builtin",
+    "integrity_level": "sha256",
+    "stems": ["drums", "bass", "other", "vocals", "guitar", "piano"],
+    "derived_outputs": [],
+    "audio_contract": {
+      "native_sample_rate": 44100,
+      "canonical_channels": 2,
+      "supported_channels": ["mono", "stereo"],
+      "stereo_to_mono_policy": "average",
+      "length_tolerance_samples": 0
+    },
+    "device_support": {
+      "supports_cuda": true,
+      "supports_cpu": true,
+      "measured_min_vram_gb": null
+    },
+    "parameter_schema": {
+      "segment_sec": {
+        "type": "float",
+        "unit": "seconds",
+        "default": 7.8,
+        "min": 2.0,
+        "max": 7.8,
+        "enum": null,
+        "requires_reload": false
+      },
+      "demucs_overlap": {
+        "type": "float",
+        "unit": "ratio",
+        "default": 0.25,
+        "min": 0.05,
+        "max": 0.75,
+        "enum": null,
+        "requires_reload": false
+      },
+      "shifts": {
+        "type": "int",
+        "unit": "count",
+        "default": 1,
+        "min": 0,
+        "max": 10,
+        "enum": null,
+        "requires_reload": false
+      },
+      "seed": {
+        "type": "int",
+        "unit": "seed",
+        "default": null,
+        "min": 0,
+        "max": 2147483647,
+        "enum": null,
+        "requires_reload": false,
+        "nullable": true
+      }
+    },
+    "presets": [
+      {
+        "id": "fast",
+        "label": "Fast",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.1, "shifts": 0 }
+      },
+      {
+        "id": "balanced",
+        "label": "Balanced",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.25, "shifts": 1 }
+      },
+      {
+        "id": "quality",
+        "label": "Quality",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.25, "shifts": 4 }
+      }
+    ],
+    "measured_benchmarks": [],
+    "artifacts": [
+      {
+        "role": "weights",
+        "filename": "5c90dfd2-34c22ccb.th",
+        "size_bytes": 54996327,
+        "sha256": "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd",
+        "provider": "direct_url",
+        "urls": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th"],
+        "required": true
+      }
+    ],
+    "legacy_ids": ["htdemucs_6s"]
+  },
+  {
+    "schema_version": 1,
+    "id": "demucs.htdemucs_ft",
+    "revision": "1.0.0",
+    "name": "HTDemucs Fine-Tuned (4-Stem Bag)",
+    "architecture": "htdemucs_ft",
+    "backend_id": "demucs_infer",
+    "source": "builtin",
+    "integrity_level": "sha256",
+    "stems": ["drums", "bass", "other", "vocals"],
+    "derived_outputs": [],
+    "audio_contract": {
+      "native_sample_rate": 44100,
+      "canonical_channels": 2,
+      "supported_channels": ["mono", "stereo"],
+      "stereo_to_mono_policy": "average",
+      "length_tolerance_samples": 0
+    },
+    "device_support": {
+      "supports_cuda": true,
+      "supports_cpu": true,
+      "measured_min_vram_gb": null
+    },
+    "parameter_schema": {
+      "segment_sec": {
+        "type": "float",
+        "unit": "seconds",
+        "default": 7.8,
+        "min": 2.0,
+        "max": 7.8,
+        "enum": null,
+        "requires_reload": false
+      },
+      "demucs_overlap": {
+        "type": "float",
+        "unit": "ratio",
+        "default": 0.25,
+        "min": 0.05,
+        "max": 0.75,
+        "enum": null,
+        "requires_reload": false
+      },
+      "shifts": {
+        "type": "int",
+        "unit": "count",
+        "default": 1,
+        "min": 0,
+        "max": 10,
+        "enum": null,
+        "requires_reload": false
+      },
+      "seed": {
+        "type": "int",
+        "unit": "seed",
+        "default": null,
+        "min": 0,
+        "max": 2147483647,
+        "enum": null,
+        "requires_reload": false,
+        "nullable": true
+      }
+    },
+    "presets": [
+      {
+        "id": "fast",
+        "label": "Fast",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.1, "shifts": 0 }
+      },
+      {
+        "id": "balanced",
+        "label": "Balanced",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.25, "shifts": 1 }
+      },
+      {
+        "id": "quality",
+        "label": "Quality",
+        "options": { "segment_sec": 7.8, "demucs_overlap": 0.25, "shifts": 4 }
+      }
+    ],
+    "measured_benchmarks": [],
+    "artifacts": [
+      {
+        "role": "weights",
+        "filename": "f7e0c4bc-ba3fe64a.th",
+        "size_bytes": 84141271,
+        "sha256": "ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066",
+        "provider": "direct_url",
+        "urls": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/f7e0c4bc-ba3fe64a.th"],
+        "required": true
+      },
+      {
+        "role": "weights",
+        "filename": "d12395a8-e57c48e6.th",
+        "size_bytes": 84141271,
+        "sha256": "e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6",
+        "provider": "direct_url",
+        "urls": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/d12395a8-e57c48e6.th"],
+        "required": true
+      },
+      {
+        "role": "weights",
+        "filename": "92cfc3b6-ef3bcb9c.th",
+        "size_bytes": 84141271,
+        "sha256": "ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2",
+        "provider": "direct_url",
+        "urls": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/92cfc3b6-ef3bcb9c.th"],
+        "required": true
+      },
+      {
+        "role": "weights",
+        "filename": "04573f0d-f3cf25b2.th",
+        "size_bytes": 84141271,
+        "sha256": "f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49",
+        "provider": "direct_url",
+        "urls": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th"],
+        "required": true
+      }
+    ],
+    "legacy_ids": ["htdemucs_ft"]
+  }
+]

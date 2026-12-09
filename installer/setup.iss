@@ -6,7 +6,7 @@
 #define MyAppPublisher "I1Kuz"
 #define MyAppURL "https://github.com/I1Kuz/bs-roformer-infer-gui"
 #define MyAppExeName "BS-RoFormer-Infer Studio.exe"
-#define RuntimeZipURL "https://github.com/I1Kuz/bs-roformer-infer-gui/releases/download/v0.1.0/runtime-cu121.zip"
+#define RuntimeZipURL "https://github.com/I1Kuz/bs-roformer-infer-gui/releases/download/v0.1.0/runtime-cu124.zip"
 
 [Setup]
 AppId={{5A0B2C3D-E4F5-4A6B-8C7D-9E0F1A2B3C4D}
@@ -67,7 +67,7 @@ begin
     // Only download if runtime is not already present
     if not FileExists(ExpandConstant('{app}\runtime\python.exe')) then begin
       DownloadPage.Clear;
-      DownloadPage.Add('{#RuntimeZipURL}', 'runtime-cu121.zip', '');
+      DownloadPage.Add('{#RuntimeZipURL}', 'runtime-cu124.zip', '');
       DownloadPage.Show;
       try
         try
@@ -93,7 +93,7 @@ var
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then begin
-    ZipPath := ExpandConstant('{tmp}\runtime-cu121.zip');
+    ZipPath := ExpandConstant('{tmp}\runtime-cu124.zip');
     DestPath := ExpandConstant('{app}\runtime');
     if FileExists(ZipPath) then begin
       WizardForm.StatusLabel.Caption := 'Extracting AI inference runtime (this may take a minute)...';

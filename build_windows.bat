@@ -6,7 +6,7 @@ echo   Building BS-RoFormer Infer Studio Executable
 echo ========================================================
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [ERROR] Virtual environment (.venv) not found.
+    echo [ERROR] Virtual environment .venv not found.
     echo Please run install_windows.bat first.
     pause
     exit /b 1
@@ -26,7 +26,7 @@ if %ERRORLEVEL% neq 0 (
     exit /b %ERRORLEVEL%
 )
 
-echo Running PyInstaller...
+echo Running PyInstaller (thin GUI bundle; ML packages live in external runtime)...
 .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --onedir --windowed ^
     --name "BS-RoFormer-Infer Studio" ^
     --icon="resources\icons\app.ico" ^
@@ -34,6 +34,19 @@ echo Running PyInstaller...
     --add-data "resources;resources" ^
     --add-data "src\app;app" ^
     --collect-data sv_ttk ^
+    --exclude-module torch ^
+    --exclude-module torchaudio ^
+    --exclude-module torchvision ^
+    --exclude-module pymss ^
+    --exclude-module pymss_core ^
+    --exclude-module demucs_infer ^
+    --exclude-module demucs ^
+    --exclude-module soxr ^
+    --exclude-module soundfile ^
+    --exclude-module numpy ^
+    --exclude-module scipy ^
+    --exclude-module yaml ^
+    --exclude-module requests ^
     src\app\main.py
 if %ERRORLEVEL% neq 0 (
     echo.

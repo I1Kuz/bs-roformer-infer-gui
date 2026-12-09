@@ -12,8 +12,11 @@ requires-python = "==3.12.*"
 dependencies = [
     "sv-ttk",
     "pywinstyles",
-    "bs-roformer-infer>=0.1.5",
+    "pymss==2.5.0",
+    "demucs-infer==4.4.0",
     "soxr>=1.2.0",
+    "soundfile>=0.12.0",
+    "requests>=2.31.0",
     "torch",
     "torchaudio",
 ]

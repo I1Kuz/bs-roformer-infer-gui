@@ -83,17 +83,53 @@ def normalize_bs_roformer_chunk_preset(raw_preset: str) -> str:
     return "auto"
 
 
+def build_raw_options_for_spec(
+    spec: ModelSpec,
+    *,
+    chunk_size_preset: str = "Auto",
+    overlap: int = 4,
+    tta: bool = False,
+    batch_size: int = 1,
+) -> dict[str, object]:
+    """Resolves schema-valid raw options for a ModelSpec from GUI/session controls."""
+    schema = spec.parameter_schema
+    if spec.backend_id == "pymss_engine" and "chunk_preset" in schema:
+        opts: dict[str, object] = {
+            "chunk_preset": normalize_bs_roformer_chunk_preset(chunk_size_preset),
+            "roformer_overlap": max(1, min(16, int(overlap))),
+        }
+        if "batch_size" in schema:
+            opts["batch_size"] = max(1, min(16, int(batch_size)))
+        if "tta" in schema:
+            opts["tta"] = bool(tta)
+        return opts
+
+    # Prefer balanced preset when available, otherwise fall back to first preset or schema defaults.
+    base: dict[str, object]
+    if spec.presets:
+        chosen = next((p for p in spec.presets if p.id == "balanced"), spec.presets[0])
+        base = dict(chosen.options)
+    else:
+        base = {k: field.default for k, field in schema.items()}
+
+    if "batch_size" in schema:
+        base["batch_size"] = max(1, min(16, int(batch_size)))
+    if "tta" in schema:
+        base["tta"] = bool(tta)
+    return base
+
+
 def build_legacy_bs_roformer_spec(
     model_id: str,
     metadata: ModelMetadata | None = None,
 ) -> ModelSpec:
-    """Builds a validated ModelSpec for a legacy BS-RoFormer model ID without importing ML libraries."""
+    """Builds a validated ModelSpec for a fallback dynamic RoFormer ID without importing ML libraries."""
     raw_id = model_id.strip() or "default"
     slug = re.sub(r"[^a-z0-9._-]", "-", raw_id.lower()).strip("._-") or "default"
     while ".." in slug:
         slug = slug.replace("..", "-")
     if not slug.startswith("dynamic."):
-        slug = f"dynamic.bs_roformer_infer.{slug}"
+        slug = f"dynamic.pymss_engine.{slug}"
     normalized_id = slug[:128].strip("._-")
 
     raw_stems = [s.strip() for s in (metadata.stems if metadata else []) if s.strip()]
@@ -133,7 +169,7 @@ def build_legacy_bs_roformer_spec(
         revision=f"dynamic-{rev_hash}",
         name=(metadata.name.strip() if metadata and metadata.name.strip() else raw_id),
         architecture="bs_roformer",
-        backend_id="bs_roformer_infer",
+        backend_id="pymss_engine",
         source=ModelSource.BACKEND_DYNAMIC,
         integrity_level=IntegrityLevel.SIZE_ONLY,
         stems=tuple(clean_stems),
@@ -179,7 +215,7 @@ def build_legacy_bs_roformer_spec(
                 filename=checkpoint,
                 size_bytes=0,
                 sha256=None,
-                provider="bs_roformer_infer",
+                provider="pymss_engine",
                 urls=(),
                 required=True,
             ),

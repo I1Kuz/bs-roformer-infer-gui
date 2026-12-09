@@ -20,13 +20,13 @@
 Фаза 2: Стабилизация очереди, снимков задач и поколений WorkerClient (отмена/рестарт)
    │
    ▼
-Фаза 3: Перенос текущего BS-RoFormer в адаптер (3a: 1:1 поведение -> 3b: AudioPipeline + derived_outputs)
+Фаза 3: Перенос инференса в универсальный адаптер и включение AudioPipeline + derived_outputs
    │
    ▼
-Фаза 4: Вертикальный срез Demucs (каталог -> скачивание -> инференс -> публикация -> отмена -> setup/runtime)
+Фаза 4: Вертикальный срез Demucs (каталог -> скачивание -> инференс -> публикация -> отмена)
    │
    ▼
-Фаза 5: Расширение каталога и GUI (фильтры, пресеты, MDX23C, SCNet, Open-Unmix, безопасный локальный импорт)
+Фаза 5: Консолидация на PyMSS 2.5.0 (удаление дублей bs-roformer-infer, полный каталог моделей/очистки, GUI и локальный импорт)
 ```
 
 ### Границы каждой фазы
@@ -41,7 +41,10 @@
   - **3a**: вынос `bs_roformer_infer` в `BackendAdapter` с сохранением текущего поведения 1:1 (включая отсутствие ресемплинга).
   - **3b**: явное включение `AudioPipeline` (ресемплинг, моно/стерео, проверка `length_tolerance_samples`, `derived_outputs`, транзакционная публикация).
 - **Фаза 4** — полный вертикальный срез `Demucs` (`htdemucs` / `htdemucs_6s`) от выбора в каталоге до проверки в установленном дистрибутиве.
-- **Фаза 5** — `Mel-Band RoFormer`, `MDX23C`, `SCNet`, `Open-Unmix`, обновлённый `ModelSelectorDialog` и безопасный локальный импорт.
+- **Фаза 5 (обновлённый объём после проверки `pymss 2.5.0`)**:
+  - удаление дублирующей зависимости `bs-roformer-infer`, `BsRoformerAdapter` и отдельного `--registry`-подпроцесса;
+  - единый универсальный `PyMSSAdapter` (`backend_id="pymss_engine"`, `pymss==2.5.0`) для всех поддерживаемых семейств PyMSS (`bs_roformer`, `mel_band_roformer`, `bs_roformer_hyperace`, `bs_conformer`, `mel_band_conformer`, `mdx23c`, `scnet`, `bandit`, `bandit_v2`, `apollo`, `vr`), при сохранении `DemucsAdapter` (`demucs-infer==4.4.0`) для `htdemucs`/`htdemucs_ft` (`BagOfModels`)/`htdemucs_6s` (`shifts`, дробный `segment_sec <= 7.8`, `seed`, `bf16`);
+  - расширение каталога (345 моделей PyMSS с SHA-256: разделение стемов + De-Reverb / De-Echo / De-Bleed / Denoise / Apollo Restoration), обновлённый `ModelSelectorDialog` с поиском и фильтрами, динамические параметры в GUI, миграция `settings.json` и безопасный локальный импорт (`weights_only=True` + SHA-256).
 
 ---
 
@@ -103,12 +106,24 @@ class SampleRateMode(StrEnum):
 
 ```json
 {
-  "bs_roformer_infer": ["bs_roformer"],
-  "demucs_infer": ["htdemucs", "htdemucs_ft", "htdemucs_6s"],
-  "openunmix_native": ["open_unmix"],
-  "pymss_core": ["bs_roformer", "mel_band_roformer", "mdx23c", "scnet"]
+  "pymss_engine": [
+    "bs_roformer",
+    "mel_band_roformer",
+    "bs_roformer_hyperace",
+    "bs_conformer",
+    "mel_band_conformer",
+    "mdx23c",
+    "scnet",
+    "bandit",
+    "bandit_v2",
+    "apollo",
+    "vr"
+  ],
+  "demucs_infer": ["htdemucs", "htdemucs_ft", "htdemucs_6s"]
 }
 ```
+
+> Примечание: после проверки `pymss==2.5.0` дублирующий движок `bs-roformer-infer` удалён в пользу единого `pymss_engine`, делегирующего загрузку архитектур и chunked OLA/TTA без дублирования логики инференса. `ArtifactStore`, `AudioPipeline`, строгий запрет `weights_only=False` для `local` и поколенческая отмена `WorkerClient` полностью остаются на стороне нашего приложения. `pymss` используется только как движок инференса и источник каталога с SHA-256 (сетевой загрузчик `pymss.model_download`, `catalog_remote` и `pymss.audio_io` не вызываются).
 
 - Каждый `ModelSpec` фиксирует **один явный** `backend_id`. Автоматическая подмена backend при ошибке **запрещена**.
 - **Канонический ключ загруженной сессии (`SessionKey`)**:
@@ -551,7 +566,7 @@ class BackendAdapter(Protocol):
 
 Схема дистрибуции ([paths.py](src/app/core/paths.py#L74-L89), [setup.iss](installer/setup.iss#L9)): GUI (`.exe`) и AI runtime (`runtime/python.exe`) разделены.
 
-1. По итогам Фазы 0 ([PHASE0_FINDINGS.md](PHASE0_FINDINGS.md)) в Фазе 4 добавляются `demucs-infer==4.4.0` + `soxr==1.2.0` (MIT, 35 пакетов с `torch 2.6.0+cu124`); в Фазе 5 — `pymss-core==0.1.17` (3 зависимости, вместо полного `pymss` с 50 пакетами) и при необходимости `openunmix`. Все зависимости добавляются синхронно в [pyproject.toml](pyproject.toml), [requirements.txt](requirements.txt) и манифест сборки `runtime-*.zip` (при этом [setup.iss](installer/setup.iss#L9) необходимо обновить с `cu121` на `cu124`).
+1. По итогам Фазы 0 ([PHASE0_FINDINGS.md](PHASE0_FINDINGS.md)) в Фазе 4 добавлены `demucs-infer==4.4.0` + `soxr>=1.2.0` (`torch 2.6.0+cu124`). Перед Фазой 5 проведена сравнительная проверка `pymss==2.5.0` vs `pymss-core==0.1.18`: в `2.5.0` в `model_catalog.json` добавлены полные `sha256` для всех 345 моделей и пакет ставится без конфликтов с `torch 2.6.0+cu124`. В Фазе 5 `bs-roformer-infer` удаляется как дубль и заменяется на `pymss==2.5.0` (с его транзитивным деревом зависимостей для покрытия всех архитектур и моделей очистки/реставрации). Все зависимости фиксируются синхронно в [pyproject.toml](pyproject.toml), [requirements.txt](requirements.txt), `uv.lock` и манифесте `runtime-cu124.zip` ([setup.iss](installer/setup.iss#L9)).
 2. Конфликты `torch`/`torchaudio` (`cu124`) проверены в изолированном `uv.lock` в Фазе 0; при изменении [pyproject.toml](pyproject.toml) в Фазе 4/5 повторяется `uv lock` и проверка в чистом runtime.
 3. Каждая фаза с изменением runtime проверяется запуском собранного приложения на чистой Windows вне `.venv` репозитория (CUDA + CPU + `offline_mode`).
 
@@ -604,8 +619,10 @@ class BackendAdapter(Protocol):
 - Сквозной сценарий: выбор из каталога -> загрузка с OS-lock и проверкой `sha256` + `.ready.json` -> инференс 4/6 стемов -> публикация директории с `manifest.json` -> отмена на середине -> повторный запуск.
 - Обработка `CUDA OOM`, обрыв загрузки (восстановление после `.partial`), повреждение управляемого кэша (ошибка хеша -> перекачивание), проверка установленного Windows runtime (CUDA + CPU + `offline_mode`).
 
-### Фаза 5 — Каталог, GUI, остальные семейства и локальный импорт
-- Отказ одного провайдера каталога не скрывает модели других backend.
-- Миграция старого `settings.json` (legacy `selected_model` через `legacy_ids`, устаревшее поле `create_subfolder_per_track`) без сбоев.
+### Фаза 5 — Консолидация на PyMSS, расширенный каталог, GUI и локальный импорт
+- Дублирующий пакет `bs-roformer-infer` удалён; единый `PyMSSAdapter` (`pymss==2.5.0`) покрывает `bs_roformer`, `mel_band_roformer`, `mdx23c`, `scnet`, `bandit_v2`, `apollo`, `vr` с `TTA`/`batch_size`/`progress_callback`/отменой и явным отклонением `bf16`.
+- Полный каталог (курируемый `builtin` + каталог PyMSS с `sha256`, включая De-Reverb / De-Bleed / Denoise / Apollo Restoration) работает на холодном старте без импорта `torch`/`pymss`; отказ одного провайдера не скрывает модели других backend.
+- Обновлённый GUI: фильтрация по категориям/задачам и поиск в `ModelSelectorDialog`, управление `TTA`/параметрами/политиками экспорта без мутации снимков в очереди.
+- Миграция старого `settings.json` (legacy `selected_model` через `legacy_ids`, удаление устаревшего `create_subfolder_per_track`) без сбоев.
 - Локальный чекпоинт, требующий `weights_only=False`, отклоняется (`UNSAFE_CHECKPOINT_PICKLE`) без автофоллбэка и без удаления файла пользователя; модификация `reference`-файла после импорта фиксируется по SHA-256 и отклоняется (`LOCAL_ARTIFACT_MODIFIED`).
-- Финальный прогон после последних правок: `.venv\Scripts\ruff check src/ tests/`, `.venv\Scripts\basedpyright`, `.venv\Scripts\pytest` и smoke-тест собранного дистрибутива.
+- Финальный прогон после последних правок: `uv lock --check --offline`, `.venv\Scripts\ruff check src/ tests/`, `.venv\Scripts\basedpyright`, `.venv\Scripts\pytest` и проверка собранного дистрибутива.

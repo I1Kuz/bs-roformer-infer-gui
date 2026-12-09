@@ -57,8 +57,14 @@ def compute_file_digest(path: Path) -> tuple[int, str]:
     return total, hasher.hexdigest()
 
 
-def verify_artifact_file(path: Path, artifact: ArtifactSpec, *, require_sha256: bool) -> bool:
-    """Checks existence, byte size, and SHA-256 (when available or required)."""
+def verify_artifact_file(
+    path: Path,
+    artifact: ArtifactSpec,
+    *,
+    require_sha256: bool,
+    check_hash: bool = True,
+) -> bool:
+    """Checks existence, byte size, and optionally SHA-256."""
     if not path.is_file():
         return False
     try:
@@ -69,6 +75,8 @@ def verify_artifact_file(path: Path, artifact: ArtifactSpec, *, require_sha256: 
         return False
     if artifact.size_bytes > 0 and stat_size != artifact.size_bytes:
         return False
+    if not check_hash:
+        return True
     if artifact.sha256 is not None:
         actual_size, actual_sha = compute_file_digest(path)
         if artifact.size_bytes > 0 and actual_size != artifact.size_bytes:
@@ -154,7 +162,11 @@ class ArtifactStore:
         self.legacy_cache_dirs: tuple[Path, ...] = (
             tuple(legacy_cache_dirs)
             if legacy_cache_dirs is not None
-            else (Path.home() / ".cache" / "bs-roformer-infer",)
+            else (
+                self.managed_root.parent,
+                Path.home() / ".cache" / "pymss" / "models",
+                Path.home() / ".cache" / "bs-roformer-infer",
+            )
         )
         self._downloader: DownloaderFn = downloader if downloader is not None else _default_http_downloader
         _ = self.cleanup_orphan_partials()
@@ -219,7 +231,8 @@ class ArtifactStore:
         )
 
     def _find_verified_legacy_artifacts(self, spec: ModelSpec) -> dict[str, Path] | None:
-        if spec.integrity_level != IntegrityLevel.SHA256:
+        has_verified_weights = any(a.role == "weights" and a.sha256 is not None for a in spec.artifacts)
+        if spec.integrity_level != IntegrityLevel.SHA256 and not has_verified_weights:
             return None
         candidate_slugs = [spec.id, *spec.legacy_ids]
         for cache_root in self.legacy_cache_dirs:
@@ -231,12 +244,47 @@ class ArtifactStore:
                     continue
                 found: dict[str, Path] = {}
                 ok = True
+                # Resolve required weights first (supports renamed legacy files whose SHA-256 matches 1:1)
                 for art in spec.artifacts:
-                    if not art.required:
+                    if not art.required or art.role == "config":
                         continue
+                    req_sha = spec.integrity_level == IntegrityLevel.SHA256 or art.role == "weights"
                     candidate_file = candidate_dir / art.filename
-                    if verify_artifact_file(candidate_file, art, require_sha256=True):
+                    if verify_artifact_file(candidate_file, art, require_sha256=req_sha):
                         found[art.filename] = candidate_file.resolve()
+                        continue
+                    matched_renamed: Path | None = None
+                    if art.sha256 is not None and art.size_bytes > 0:
+                        for disk_item in sorted(candidate_dir.iterdir()):
+                            if (
+                                disk_item.is_file()
+                                and disk_item.stat().st_size == art.size_bytes
+                                and verify_artifact_file(disk_item, art, require_sha256=True)
+                            ):
+                                matched_renamed = disk_item.resolve()
+                                break
+                    if matched_renamed is not None:
+                        found[art.filename] = matched_renamed
+                    else:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+
+                for art in spec.artifacts:
+                    if not art.required or art.role != "config":
+                        continue
+                    req_sha = spec.integrity_level == IntegrityLevel.SHA256
+                    candidate_file = candidate_dir / art.filename
+                    if verify_artifact_file(candidate_file, art, require_sha256=req_sha):
+                        found[art.filename] = candidate_file.resolve()
+                        continue
+                    yaml_candidates = [
+                        p for p in sorted(candidate_dir.iterdir())
+                        if p.is_file() and p.suffix.lower() in (".yaml", ".yml") and p.stat().st_size > 0
+                    ]
+                    if not req_sha and len(yaml_candidates) == 1:
+                        found[art.filename] = yaml_candidates[0].resolve()
                     else:
                         ok = False
                         break
@@ -244,7 +292,7 @@ class ArtifactStore:
                     return found
         return None
 
-    def inspect_weights_state(self, spec: ModelSpec) -> WeightsState:
+    def inspect_weights_state(self, spec: ModelSpec, *, verify_sha256: bool = True) -> WeightsState:
         """Non-mutating local inspection of artifact readiness (never performs network calls)."""
         if spec.source == ModelSource.LOCAL:
             for art in spec.artifacts:
@@ -253,7 +301,7 @@ class ArtifactStore:
                 src = self._locate_local_artifact(spec, art)
                 if src is None or not src.is_file():
                     return WeightsState.MISSING
-                if not verify_artifact_file(src, art, require_sha256=True):
+                if not verify_artifact_file(src, art, require_sha256=True, check_hash=verify_sha256):
                     return WeightsState.CORRUPTED
             return WeightsState.PRESENT
 
@@ -271,7 +319,7 @@ class ArtifactStore:
                 if not path.is_file():
                     all_valid = False
                     break
-                if not verify_artifact_file(path, art, require_sha256=req_sha):
+                if not verify_artifact_file(path, art, require_sha256=req_sha, check_hash=verify_sha256):
                     return WeightsState.CORRUPTED
             if all_valid:
                 return WeightsState.PRESENT
@@ -279,7 +327,7 @@ class ArtifactStore:
         if partial_dir.is_dir():
             return WeightsState.PARTIAL
 
-        if self._find_verified_legacy_artifacts(spec) is not None:
+        if verify_sha256 and self._find_verified_legacy_artifacts(spec) is not None:
             return WeightsState.PRESENT
 
         for art in spec.artifacts:
@@ -297,22 +345,32 @@ class ArtifactStore:
         """Resolves and verifies all required local artifact paths for spec."""
         if spec.source == ModelSource.LOCAL:
             return self._resolve_local_model(spec)
-        if spec.source == ModelSource.BACKEND_DYNAMIC and spec.backend_id == "bs_roformer_infer":
-            return self._resolve_dynamic_bs_roformer(spec, offline_mode=offline_mode)
         return self._resolve_managed_builtin(spec, offline_mode=offline_mode, progress_cb=progress_cb)
 
+    @staticmethod
+    def _is_managed_local_copy(spec: ModelSpec, src_path: Path) -> bool:
+        try:
+            resolved = src_path.resolve()
+            return (
+                resolved.parent.name == spec.revision
+                and resolved.parent.parent.name == spec.id
+                and resolved.parent.parent.parent.name == "custom_models"
+            )
+        except OSError:
+            return False
+
     def _locate_local_artifact(self, spec: ModelSpec, art: ArtifactSpec) -> Path | None:
-        custom_path = self.managed_root.parent / "custom_models" / spec.id / spec.revision / art.filename
-        if custom_path.is_file():
-            return custom_path
         for url in art.urls:
             candidate = _resolve_local_source_path(url)
             if candidate.is_file():
                 return candidate
+        custom_path = self.managed_root.parent / "custom_models" / spec.id / spec.revision / art.filename
+        if custom_path.is_file():
+            return custom_path
         return None
 
     def _resolve_local_model(self, spec: ModelSpec) -> ResolvedArtifacts:
-        """Copies local/reference artifacts to verified cache, hashing copied bytes BEFORE publishing."""
+        """Verifies local models; for reference policy, caches verified bytes without collision across configs."""
         if spec.integrity_level != IntegrityLevel.SHA256:
             raise ArtifactError(
                 "MISSING_ARTIFACT_HASH",
@@ -321,41 +379,61 @@ class ArtifactStore:
             )
 
         _ = validate_safe_path_token(spec.revision, "revision")
-        verified_dir = (self.managed_root / "local_verified_cache" / spec.revision).resolve()
+        _ = validate_model_id(spec.id)
+        cache_key = f"{spec.id}__{spec.spec_digest()[:16]}"
+        verified_dir = (self.managed_root / "local_verified_cache" / cache_key).resolve()
         if not verified_dir.is_relative_to(self.managed_root):
             raise ArtifactError("UNSAFE_PATH_TOKEN", f"Verified cache escapes managed_root: {verified_dir}", recoverable=False)
 
-        verified_dir.mkdir(parents=True, exist_ok=True)
+        resolved_paths: dict[str, Path] = {}
         partial_lock = verified_dir / ".partial.lock"
         partial_dir = verified_dir / ".partial"
 
-        resolved_paths: dict[str, Path] = {}
-        with ExclusiveFileLock(partial_lock, timeout_sec=30.0):
-            partial_dir.mkdir(parents=True, exist_ok=True)
-            for art in spec.artifacts:
-                if not art.required:
-                    continue
-                if art.sha256 is None or art.size_bytes <= 0:
+        for art in spec.artifacts:
+            if not art.required:
+                continue
+            if art.sha256 is None or art.size_bytes <= 0:
+                raise ArtifactError(
+                    "MISSING_ARTIFACT_HASH",
+                    f"Local artifact {art.filename!r} missing required sha256 or size_bytes",
+                    recoverable=False,
+                )
+
+            src_path = self._locate_local_artifact(spec, art)
+            if src_path is None or not src_path.is_file():
+                raise ArtifactError(
+                    "LOCAL_ARTIFACT_MODIFIED",
+                    f"Local artifact missing: {art.filename}",
+                    recoverable=False,
+                )
+
+            # Managed copies inside custom_models/ already reside in app-owned storage; verify in-place without extra duplication.
+            if self._is_managed_local_copy(spec, src_path):
+                if not verify_artifact_file(src_path, art, require_sha256=True):
                     raise ArtifactError(
-                        "MISSING_ARTIFACT_HASH",
-                        f"Local artifact {art.filename!r} missing required sha256 or size_bytes",
+                        "LOCAL_ARTIFACT_MODIFIED",
+                        f"Managed local artifact {art.filename!r} failed SHA-256 check",
                         recoverable=False,
                     )
-                dest_path = self._safe_artifact_path(verified_dir, art.filename)
-                custom_path = self.managed_root.parent / "custom_models" / spec.id / spec.revision / art.filename
-                is_managed_copy = custom_path.is_file()
-                if is_managed_copy and verify_artifact_file(dest_path, art, require_sha256=True):
+                resolved_paths[art.filename] = src_path.resolve()
+                continue
+
+            # Reference policy: verify source SHA-256 first, then reuse or atomically populate collision-free cache copy.
+            if not verify_artifact_file(src_path, art, require_sha256=True):
+                raise ArtifactError(
+                    "LOCAL_ARTIFACT_MODIFIED",
+                    f"Local artifact {art.filename!r} checksum mismatch (expected {art.sha256})",
+                    recoverable=False,
+                )
+
+            verified_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = self._safe_artifact_path(verified_dir, art.filename)
+            with ExclusiveFileLock(partial_lock, timeout_sec=30.0):
+                if verify_artifact_file(dest_path, art, require_sha256=True):
                     resolved_paths[art.filename] = dest_path
                     continue
 
-                src_path = self._locate_local_artifact(spec, art)
-                if src_path is None or not src_path.is_file():
-                    raise ArtifactError(
-                        "LOCAL_ARTIFACT_MODIFIED",
-                        f"Local artifact missing: {art.filename}",
-                        recoverable=False,
-                    )
-
+                partial_dir.mkdir(parents=True, exist_ok=True)
                 part_path = partial_dir / f"{art.filename}.part"
                 try:
                     with src_path.open("rb") as src_f, part_path.open("wb") as dst_f:
@@ -368,7 +446,7 @@ class ArtifactStore:
                             part_path.unlink(missing_ok=True)
                         raise ArtifactError(
                             "LOCAL_ARTIFACT_MODIFIED",
-                            f"Local artifact {art.filename!r} checksum mismatch (expected {art.sha256}, got {copied_sha})",
+                            f"Local artifact {art.filename!r} changed during copy (expected {art.sha256}, got {copied_sha})",
                             recoverable=False,
                         )
                     os.replace(part_path, dest_path)
@@ -385,69 +463,6 @@ class ArtifactStore:
                     ) from exc
 
         return self._build_resolved(spec, resolved_paths)
-
-    def _resolve_dynamic_bs_roformer(self, spec: ModelSpec, *, offline_mode: bool) -> ResolvedArtifacts:
-        from bs_roformer.download import MODEL_REGISTRY, models_search_dirs
-
-        bs_slug = spec.legacy_ids[0] if spec.legacy_ids else spec.id
-        if offline_mode:
-            try:
-                entry = MODEL_REGISTRY.get(bs_slug)
-            except Exception as exc:
-                raise ArtifactError(
-                    "ARTIFACT_OFFLINE_MISSING",
-                    f"Model {spec.id!r} ({bs_slug!r}) not found in registry while offline_mode=True",
-                    recoverable=True,
-                ) from exc
-
-            search_dirs = [*self.legacy_cache_dirs, *models_search_dirs()]
-            for base in search_dirs:
-                model_dir = base / entry.slug
-                ckpt_path = model_dir / entry.checkpoint
-                config_path = model_dir / entry.config
-                if not ckpt_path.is_file() or not config_path.is_file():
-                    continue
-                if ckpt_path.stat().st_size <= 0 or config_path.stat().st_size <= 0:
-                    continue
-
-                artifacts_ok = True
-                for art in spec.artifacts:
-                    if not art.required:
-                        continue
-                    if (
-                        art.filename == "model.ckpt"
-                        and spec.source == ModelSource.BACKEND_DYNAMIC
-                        and art.size_bytes == 0
-                        and art.sha256 is None
-                    ):
-                        continue
-                    art_path = model_dir / art.filename
-                    if not verify_artifact_file(art_path, art, require_sha256=(art.sha256 is not None)):
-                        artifacts_ok = False
-                        break
-                if artifacts_ok:
-                    return ResolvedArtifacts(
-                        files_by_role={"weights": (ckpt_path.resolve(),), "config": (config_path.resolve(),)},
-                        primary_weights=ckpt_path.resolve(),
-                        config_file=config_path.resolve(),
-                    )
-
-            raise ArtifactError(
-                "ARTIFACT_OFFLINE_MISSING",
-                f"Complete local cache (checkpoint + config) missing for {spec.id!r} while offline_mode=True",
-                recoverable=True,
-            )
-
-        from bs_roformer import ensure_model_assets
-
-        lock_path = self.managed_root / ".dynamic_bs_roformer.lock"
-        with ExclusiveFileLock(lock_path, timeout_sec=120.0):
-            ckpt_path, config_path = ensure_model_assets(bs_slug)
-        return ResolvedArtifacts(
-            files_by_role={"weights": (Path(ckpt_path).resolve(),), "config": (Path(config_path).resolve(),)},
-            primary_weights=Path(ckpt_path).resolve(),
-            config_file=Path(config_path).resolve(),
-        )
 
     def _resolve_managed_builtin(
         self,

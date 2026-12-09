@@ -43,23 +43,41 @@ _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
 
 BACKEND_SUPPORTED_ARCHITECTURES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
-        "bs_roformer_infer": frozenset({"bs_roformer"}),
+        "pymss_engine": frozenset(
+            {
+                "bs_roformer",
+                "mel_band_roformer",
+                "bs_roformer_hyperace",
+                "bs_conformer",
+                "mel_band_conformer",
+                "mdx23c",
+                "scnet",
+                "bandit",
+                "bandit_v2",
+                "apollo",
+                "vr",
+            }
+        ),
         "demucs_infer": frozenset({"htdemucs", "htdemucs_ft", "htdemucs_6s"}),
-        "openunmix_native": frozenset({"open_unmix"}),
-        "pymss_core": frozenset({"bs_roformer", "mel_band_roformer", "mdx23c", "scnet"}),
     }
 )
 
 ARCHITECTURE_SUPPORTED_PARAMETERS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
-        "bs_roformer": frozenset({"chunk_preset", "roformer_overlap"}),
-        "mel_band_roformer": frozenset({"chunk_preset", "roformer_overlap"}),
+        "bs_roformer": frozenset({"chunk_preset", "roformer_overlap", "batch_size", "tta"}),
+        "mel_band_roformer": frozenset({"chunk_preset", "roformer_overlap", "batch_size", "tta"}),
+        "bs_roformer_hyperace": frozenset({"chunk_preset", "roformer_overlap", "batch_size", "tta"}),
+        "bs_conformer": frozenset({"chunk_preset", "roformer_overlap", "batch_size", "tta"}),
+        "mel_band_conformer": frozenset({"chunk_preset", "roformer_overlap", "batch_size", "tta"}),
         "htdemucs": frozenset({"segment_sec", "demucs_overlap", "shifts", "seed"}),
         "htdemucs_ft": frozenset({"segment_sec", "demucs_overlap", "shifts", "seed"}),
         "htdemucs_6s": frozenset({"segment_sec", "demucs_overlap", "shifts", "seed"}),
-        "mdx23c": frozenset({"chunk_samples", "mdx_overlap", "tta"}),
-        "scnet": frozenset({"chunk_samples", "scnet_overlap"}),
-        "open_unmix": frozenset(),
+        "mdx23c": frozenset({"chunk_samples", "mdx_overlap", "tta", "batch_size"}),
+        "scnet": frozenset({"chunk_samples", "scnet_overlap", "tta", "batch_size"}),
+        "bandit": frozenset({"chunk_samples", "overlap_steps", "batch_size", "tta"}),
+        "bandit_v2": frozenset({"chunk_samples", "overlap_steps", "batch_size", "tta"}),
+        "apollo": frozenset({"chunk_samples", "overlap_steps", "batch_size"}),
+        "vr": frozenset({"window_size", "aggression", "batch_size", "tta"}),
     }
 )
 
