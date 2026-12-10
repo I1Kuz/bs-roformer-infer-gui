@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import queue
+import shutil
+import tempfile
 import threading
 import tkinter as tk
 from collections.abc import Callable
@@ -53,6 +55,7 @@ class BenchmarkDialog(tk.Toplevel):
         store: BenchmarkStore,
         is_queue_busy: Callable[[], bool],
         on_finished: Callable[[], None] | None = None,
+        on_open_in_mixer: Callable[[Path, Path | None], None] | None = None,
         initial_dir: str = "",
     ) -> None:
         super().__init__(parent)
@@ -68,10 +71,13 @@ class BenchmarkDialog(tk.Toplevel):
         self._store: BenchmarkStore = store
         self._is_queue_busy: Callable[[], bool] = is_queue_busy
         self._on_finished: Callable[[], None] | None = on_finished
+        self._on_open_in_mixer: Callable[[Path, Path | None], None] | None = on_open_in_mixer
         self._initial_dir: str = initial_dir
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._runner: BenchmarkRunner | None = None
         self._thread: threading.Thread | None = None
+        self._work_dir: Path | None = None
+        self._outcomes: dict[str, BenchmarkOutcome] = {}
 
         frame = ttk.Frame(self, padding=10)
         frame.pack(fill="both", expand=True)
@@ -87,6 +93,10 @@ class BenchmarkDialog(tk.Toplevel):
         opts.pack(fill="x", pady=(6, 0))
         self.warmup_var: tk.BooleanVar = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text=mt.bench_warmup, variable=self.warmup_var).pack(side="left")
+        self.keep_outputs_var: tk.BooleanVar = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text=mt.bench_keep_outputs, variable=self.keep_outputs_var).pack(
+            side="left", padx=(14, 0)
+        )
         ttk.Label(frame, text=mt.bench_note, foreground=COLOR_TEXT_MUTED, wraplength=820).pack(anchor="w", pady=(4, 6))
 
         self.tree: ttk.Treeview = ttk.Treeview(frame, columns=_COLUMNS, height=8)
@@ -118,7 +128,13 @@ class BenchmarkDialog(tk.Toplevel):
         self.btn_cancel.pack(side="right", padx=6)
         self.btn_run: ttk.Button = ttk.Button(bottom, text=mt.bench_run, command=self._run)
         self.btn_run.pack(side="right")
+        self.btn_open_mixer: ttk.Button = ttk.Button(
+            bottom, text=mt.bench_open_mixer, command=self._open_selected_in_mixer, state="disabled"
+        )
+        if on_open_in_mixer is not None:
+            self.btn_open_mixer.pack(side="right", padx=(0, 6))
 
+        _ = self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_mixer_btn())
         self.protocol("WM_DELETE_WINDOW", self._close)
         _ = self.after(100, self._poll)
 
@@ -148,14 +164,22 @@ class BenchmarkDialog(tk.Toplevel):
             return
         for task in self.tasks:
             self.tree.item(task.spec.id, values=("",) * len(_COLUMNS))
+        self._outcomes.clear()
+        self._cleanup_work_dir()
+        keep = bool(self.keep_outputs_var.get())
+        work_dir = Path(tempfile.mkdtemp(prefix="bsr-bench-")) if keep else None
+        self._work_dir = work_dir
         runner = BenchmarkRunner(
             self._queue_manager,
             self._store,
             input_file=path,
             warmup=bool(self.warmup_var.get()),
+            work_dir=work_dir,
+            keep_outputs=keep,
             on_status=lambda i, n, name, stage: self._events.put(("status", (i, n, name, stage))),
         )
         self._runner = runner
+        _ = self.btn_open_mixer.config(state="disabled")
 
         def _work() -> None:
             try:
@@ -191,10 +215,12 @@ class BenchmarkDialog(tk.Toplevel):
                     for outcome in payload:  # pyright: ignore[reportUnknownVariableType]
                         if isinstance(outcome, BenchmarkOutcome) and self.tree.exists(outcome.model_id):
                             self.tree.item(outcome.model_id, values=format_outcome_row(outcome))
+                            self._outcomes[outcome.model_id] = outcome
                     cancelled = self._runner is not None and self._runner.cancelled
                     self.status_var.set(mt.bench_cancelled if cancelled else mt.bench_done)
                     _ = self.btn_run.config(state="normal")
                     _ = self.btn_cancel.config(state="disabled")
+                    self._update_mixer_btn()
                     if self._on_finished is not None:
                         self._on_finished()
         except queue.Empty:
@@ -202,7 +228,35 @@ class BenchmarkDialog(tk.Toplevel):
         if self.winfo_exists():
             _ = self.after(150, self._poll)
 
+    def _update_mixer_btn(self) -> None:
+        if self._on_open_in_mixer is None:
+            return
+        sel = self.tree.selection()
+        out = self._outcomes.get(sel[0]) if sel else None
+        ok = out is not None and out.manifest_path is not None and Path(out.manifest_path).is_file()
+        _ = self.btn_open_mixer.config(state="normal" if ok else "disabled")
+
+    def _open_selected_in_mixer(self) -> None:
+        if self._on_open_in_mixer is None:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            return
+        out = self._outcomes.get(sel[0])
+        if out is None or out.manifest_path is None:
+            return
+        orig = Path(out.input_file) if out.input_file else None
+        self._on_open_in_mixer(Path(out.manifest_path), orig)
+
+    def _cleanup_work_dir(self) -> None:
+        if self._work_dir is not None and self._work_dir.exists():
+            shutil.rmtree(self._work_dir, ignore_errors=True)
+        self._work_dir = None
+
     def _close(self) -> None:
         if self._runner is not None and self.running:
             self._runner.cancel()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._cleanup_work_dir()
         self.destroy()

@@ -108,6 +108,8 @@ class QueueTranslations:
     action_open_folder: str
     action_reveal_input: str
     action_open_output: str
+    action_listen: str
+    action_analyze: str
     action_prioritize: str
     action_remove: str
     start_transform: str
@@ -271,6 +273,91 @@ class ModelDialogTranslations:
     bench_need_input: str
     bench_ok: str
     bench_note: str
+    bench_keep_outputs: str
+    bench_open_mixer: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class PreviewTranslations:
+    frame_title: str
+    btn_mixer: str
+    btn_play: str
+    btn_pause: str
+    btn_stop: str
+    btn_open_folder: str
+    ab_mix: str
+    ab_original: str
+    level_match: str
+    loop_ab: str
+    loop_set_a: str
+    loop_set_b: str
+    loop_clear: str
+    master_vol: str
+    solo_short: str
+    mute_short: str
+    clip_warn: str
+    btn_save_mix: str
+    loading_tracks: str
+    no_session: str
+    atten_fmt: str
+    save_mix_title: str
+    save_mix_done_fmt: str
+    err_title: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class LabTranslations:
+    tab_separate: str
+    tab_lab: str
+    analyzer_frame: str
+    track_lbl: str
+    browse: str
+    btn_analyze: str
+    analyzing: str
+    no_analysis: str
+    metrics_fmt: str
+    warn_clipping_fmt: str
+    warn_dc: str
+    warn_silence: str
+    dsp_frame: str
+    chk_trim: str
+    chk_norm: str
+    chk_hp: str
+    chk_gate: str
+    btn_apply_dsp: str
+    dsp_running: str
+    chains_frame: str
+    preset_lbl: str
+    btn_save_preset: str
+    btn_delete_preset: str
+    btn_add_model: str
+    btn_add_dsp: str
+    btn_move_up: str
+    btn_move_down: str
+    btn_remove_step: str
+    col_step: str
+    col_kind: str
+    col_target: str
+    col_stem_or_params: str
+    col_status: str
+    status_ready: str
+    status_missing: str
+    status_invalid: str
+    btn_download_missing: str
+    downloading_fmt: str
+    chk_stage_by_stage: str
+    chk_keep_intermediate: str
+    out_dir_lbl: str
+    btn_run_file: str
+    btn_run_folder: str
+    btn_cancel_chain: str
+    btn_open_result_mixer: str
+    save_preset_title: str
+    save_preset_prompt: str
+    err_title: str
+    chain_done_fmt: str
 
 
 @final
@@ -329,6 +416,8 @@ class AppTranslations:
     model_dialog: ModelDialogTranslations
     local_import: LocalImportDialogTranslations
     help_dialog: HelpDialogTranslations
+    preview: PreviewTranslations
+    lab: LabTranslations
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +611,8 @@ _EN_TRANSLATIONS = AppTranslations(
         action_open_folder="Open Folder",
         action_reveal_input="Show in Folder",
         action_open_output="Open Output Folder",
+        action_listen="Listen / Stem Mixer",
+        action_analyze="Analyze Track (Audio Lab)",
         action_prioritize="Move to Top",
         action_remove="Remove",
         start_transform="Start Transform",
@@ -635,6 +726,8 @@ _EN_TRANSLATIONS = AppTranslations(
         bench_need_input='Choose a test audio file (30-60 s is enough).',
         bench_ok='OK',
         bench_note='Outputs go to a temporary folder and are deleted afterwards. Measured VRAM is used for compatibility checks.',
+        bench_keep_outputs='Keep outputs for A/B listening (while open)',
+        bench_open_mixer='Open in A/B Mixer',
         preset_label='Preset:',
         detail_author_fmt='Author: {author}',
         detail_published_fmt='Published: {date}',
@@ -716,6 +809,83 @@ _EN_TRANSLATIONS = AppTranslations(
         settings_content=_EN_SETTINGS_GUIDE,
         models_content=_EN_MODELS_GUIDE,
         about_content=_EN_ABOUT,
+    ),
+    preview=PreviewTranslations(
+        frame_title="Audio Preview & Stem Mixer",
+        btn_mixer="Stem Mixer",
+        btn_play="Play",
+        btn_pause="Pause",
+        btn_stop="Stop",
+        btn_open_folder="Open Result...",
+        ab_mix="B: Stems Mix",
+        ab_original="A: Original",
+        level_match="Level Match",
+        loop_ab="Loop",
+        loop_set_a="Set A",
+        loop_set_b="Set B",
+        loop_clear="Clear",
+        master_vol="Master:",
+        solo_short="S",
+        mute_short="M",
+        clip_warn="CLIP",
+        btn_save_mix="Save Mix...",
+        loading_tracks="Decoding & aligning tracks...",
+        no_session="Select a finished track in the queue (double-click) or open a result folder to listen.",
+        atten_fmt="Atten ×{factor:.2f}",
+        save_mix_title="Export Custom Mix",
+        save_mix_done_fmt="Custom mix saved: {path}",
+        err_title="Audio Player Error",
+    ),
+    lab=LabTranslations(
+        tab_separate="Separate & Mix",
+        tab_lab="AI Audio Lab",
+        analyzer_frame="Track Analyzer & Quick DSP",
+        track_lbl="Audio File:",
+        browse="Browse...",
+        btn_analyze="Analyze Track",
+        analyzing="Analyzing...",
+        no_analysis="Select an audio file or right-click a finished track in the queue -> Analyze.",
+        metrics_fmt="LUFS: {lufs:.1f}  |  LRA: {lra:.1f} LU  |  True Peak: {tp:.1f} dBTP  |  BPM: {bpm:.1f}{bpm_q}  |  Key: {key} ({camelot})  |  Silence: {lead:.2f}s / {trail:.2f}s",
+        warn_clipping_fmt="Clipping ({count} samples)",
+        warn_dc="DC offset",
+        warn_silence="Edge silence",
+        dsp_frame="Quick DSP Fixes",
+        chk_trim="Trim Silence",
+        chk_norm="Normalize LUFS:",
+        chk_hp="High-pass Hz:",
+        chk_gate="Noise Gate dB:",
+        btn_apply_dsp="Apply & Open in A/B Mixer",
+        dsp_running="Applying DSP...",
+        chains_frame="Multi-Step AI + DSP Chains",
+        preset_lbl="Preset:",
+        btn_save_preset="Save Preset...",
+        btn_delete_preset="Delete",
+        btn_add_model="+ AI Model Step",
+        btn_add_dsp="+ DSP Step",
+        btn_move_up="↑",
+        btn_move_down="↓",
+        btn_remove_step="Remove",
+        col_step="Step",
+        col_kind="Type",
+        col_target="Model / Operation",
+        col_stem_or_params="Stem / Parameters",
+        col_status="Status",
+        status_ready="Ready",
+        status_missing="Not installed",
+        status_invalid="Invalid",
+        btn_download_missing="Download Missing Models",
+        downloading_fmt="Downloading {model_id} ({pct:.0f}%)...",
+        chk_stage_by_stage="Stage-by-Stage batch (faster VRAM)",
+        chk_keep_intermediate="Keep intermediate steps (A/B compare)",
+        out_dir_lbl="Output Folder:",
+        btn_run_file="Run Chain on File",
+        btn_run_folder="Run Chain on Folder...",
+        btn_cancel_chain="Cancel Chain",
+        btn_open_result_mixer="Open Final Result in A/B Mixer",
+        save_preset_title="Save Chain Preset",
+        save_preset_prompt="Enter preset name:",
+        err_title="AI Audio Lab Error",
+        chain_done_fmt="Chain finished: {count} track(s) -> {out_dir}",
     ),
 )
 
@@ -911,6 +1081,8 @@ _UK_TRANSLATIONS = AppTranslations(
         action_open_folder="Відкрити папку",
         action_reveal_input="Показати у папці",
         action_open_output="Відкрити папку збереження",
+        action_listen="Прослухати / Stem Mixer",
+        action_analyze="Аналіз треку (Audio Lab)",
         action_prioritize="На початок черги",
         action_remove="Видалити",
         start_transform="Розпочати обробку",
@@ -1024,6 +1196,8 @@ _UK_TRANSLATIONS = AppTranslations(
         bench_need_input='Оберіть тестовий аудіофайл (30–60 с достатньо).',
         bench_ok='OK',
         bench_note='Результати пишуться в тимчасову теку й видаляються. Виміряна VRAM використовується для перевірки сумісності.',
+        bench_keep_outputs='Залишати результати для A/B-прослуховування',
+        bench_open_mixer='Відкрити в A/B-мікшері',
         preset_label='Пресет:',
         detail_author_fmt='Автор: {author}',
         detail_published_fmt='Опубліковано: {date}',
@@ -1105,6 +1279,83 @@ _UK_TRANSLATIONS = AppTranslations(
         settings_content=_UK_SETTINGS_GUIDE,
         models_content=_UK_MODELS_GUIDE,
         about_content=_UK_ABOUT,
+    ),
+    preview=PreviewTranslations(
+        frame_title="Прослуховування та Stem Mixer",
+        btn_mixer="Stem Mixer",
+        btn_play="Грати",
+        btn_pause="Пауза",
+        btn_stop="Стоп",
+        btn_open_folder="Відкрити результат...",
+        ab_mix="B: Мікс стемів",
+        ab_original="A: Оригінал",
+        level_match="Вирівн. гучності",
+        loop_ab="Петля",
+        loop_set_a="Точка A",
+        loop_set_b="Точка B",
+        loop_clear="Скинути",
+        master_vol="Майстер:",
+        solo_short="S",
+        mute_short="M",
+        clip_warn="CLIP",
+        btn_save_mix="Зберегти мікс...",
+        loading_tracks="Декодування та синхронізація доріжок...",
+        no_session="Оберіть завершений трек у черзі (подвійний клік) або відкрийте папку з результатом.",
+        atten_fmt="Ослабл. ×{factor:.2f}",
+        save_mix_title="Експорт власного міксу",
+        save_mix_done_fmt="Власний мікс збережено: {path}",
+        err_title="Помилка аудіоплеєра",
+    ),
+    lab=LabTranslations(
+        tab_separate="Розділення та мікшер",
+        tab_lab="AI Audio Lab",
+        analyzer_frame="Аналізатор треку та швидкий DSP",
+        track_lbl="Аудіофайл:",
+        browse="Огляд...",
+        btn_analyze="Аналізувати трек",
+        analyzing="Аналізується...",
+        no_analysis="Оберіть аудіофайл або натисніть правою кнопкою на готовий трек у черзі -> Аналізувати.",
+        metrics_fmt="LUFS: {lufs:.1f}  |  LRA: {lra:.1f} LU  |  True Peak: {tp:.1f} dBTP  |  BPM: {bpm:.1f}{bpm_q}  |  Key: {key} ({camelot})  |  Тиша: {lead:.2f}s / {trail:.2f}s",
+        warn_clipping_fmt="Кліпінг ({count} семплів)",
+        warn_dc="DC-зміщення",
+        warn_silence="Тиша на краях",
+        dsp_frame="Швидкі DSP-виправлення",
+        chk_trim="Обрізати тишу",
+        chk_norm="Нормалізувати LUFS:",
+        chk_hp="ФВЧ (Гц):",
+        chk_gate="Шумодав dB:",
+        btn_apply_dsp="Застосувати та відкрити в A/B мікшері",
+        dsp_running="Застосування DSP...",
+        chains_frame="Багатокрокові AI + DSP ланцюги",
+        preset_lbl="Пресет:",
+        btn_save_preset="Зберегти пресет...",
+        btn_delete_preset="Видалити",
+        btn_add_model="+ Крок AI моделі",
+        btn_add_dsp="+ Крок DSP",
+        btn_move_up="↑",
+        btn_move_down="↓",
+        btn_remove_step="Видалити крок",
+        col_step="Крок",
+        col_kind="Тип",
+        col_target="Модель / Операція",
+        col_stem_or_params="Стем / Параметри",
+        col_status="Статус",
+        status_ready="Готово",
+        status_missing="Не встановлено",
+        status_invalid="Невірний",
+        btn_download_missing="Завантажити відсутні моделі",
+        downloading_fmt="Завантаження {model_id} ({pct:.0f}%)...",
+        chk_stage_by_stage="Stage-by-Stage для папок (менше VRAM)",
+        chk_keep_intermediate="Зберігати проміжні кроки (для A/B)",
+        out_dir_lbl="Папка збереження:",
+        btn_run_file="Запустити на файлі",
+        btn_run_folder="Запустити на папці...",
+        btn_cancel_chain="Скасувати ланцюг",
+        btn_open_result_mixer="Відкрити фінал у A/B мікшері",
+        save_preset_title="Зберегти пресет ланцюга",
+        save_preset_prompt="Введіть назву пресету:",
+        err_title="Помилка AI Audio Lab",
+        chain_done_fmt="Ланцюг завершено: {count} трек(ів) -> {out_dir}",
     ),
 )
 

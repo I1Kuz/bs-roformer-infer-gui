@@ -50,6 +50,11 @@ class AppSettings:
     # Per-model export selection: stems to write and derived outputs to produce (absent = model defaults).
     export_stems_by_model: dict[str, list[str]] = field(default_factory=dict)
     derived_outputs_by_model: dict[str, list[str]] = field(default_factory=dict)
+    preview_master_volume: float = 1.0
+    preview_level_match: bool = True
+    lab_batch_by_stage: bool = True
+    lab_keep_intermediate: bool = False
+    user_chains: list[dict[str, object]] = field(default_factory=list)
 
 
 def _sanitize_id_list(raw: object, limit: int) -> tuple[list[str], bool]:
@@ -99,6 +104,30 @@ def _sanitize_name_map(raw: object) -> tuple[dict[str, list[str]], bool]:
         if isinstance(names, list):
             clean[mid] = names_clean
     return clean, clean != raw
+
+
+def _sanitize_user_chains(raw: object) -> tuple[list[dict[str, object]], bool]:
+    if not isinstance(raw, list):
+        return [], True
+    from app.inference.chains import ChainSpec
+
+    clean: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    changed = False
+    for item in cast(list[object], raw):
+        if len(clean) >= 50:
+            changed = True
+            break
+        try:
+            spec = ChainSpec.from_dict(item, builtin=False)
+            if spec.id in seen_ids:
+                changed = True
+                continue
+            seen_ids.add(spec.id)
+            clean.append(spec.to_dict())
+        except Exception:
+            changed = True
+    return clean, changed or len(clean) != len(cast(list[object], raw))
 
 
 @final
@@ -152,6 +181,14 @@ class SettingsManager:
                     if self.settings.download_mirror not in MIRROR_SETTING_CHOICES:
                         self.settings.download_mirror = "auto"
                         migrated = True
+                    if not math.isfinite(self.settings.preview_master_volume):
+                        self.settings.preview_master_volume = 1.0
+                        migrated = True
+                    else:
+                        clamped_vol = max(0.0, min(1.0, float(self.settings.preview_master_volume)))
+                        if clamped_vol != self.settings.preview_master_volume:
+                            self.settings.preview_master_volume = clamped_vol
+                            migrated = True
                     migrated = self._sanitize_collections(raw_dict) or migrated
 
                 if migrated:
@@ -181,6 +218,9 @@ class SettingsManager:
             changed = changed or c
         if "derived_outputs_by_model" in raw_dict:
             s.derived_outputs_by_model, c = _sanitize_name_map(raw_dict["derived_outputs_by_model"])
+            changed = changed or c
+        if "user_chains" in raw_dict:
+            s.user_chains, c = _sanitize_user_chains(raw_dict["user_chains"])
             changed = changed or c
         return changed
 

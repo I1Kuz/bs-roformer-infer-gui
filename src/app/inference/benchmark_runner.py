@@ -64,6 +64,8 @@ class BenchmarkOutcome:
     model_name: str
     record: BenchmarkRecord | None
     error: str | None
+    manifest_path: str | None = None
+    input_file: str | None = None
 
 
 _DURATION_PROBE_SCRIPT = (
@@ -118,6 +120,7 @@ class BenchmarkRunner:
         poll_interval_sec: float = 0.2,
         job_timeout_sec: float = 3600.0,
         work_dir: Path | None = None,
+        keep_outputs: bool = False,
     ) -> None:
         self.queue: BenchmarkQueue = queue
         self.store: BenchmarkStore | None = store
@@ -129,6 +132,7 @@ class BenchmarkRunner:
         self.poll_interval_sec: float = poll_interval_sec
         self.job_timeout_sec: float = job_timeout_sec
         self._work_dir: Path | None = work_dir
+        self._keep_outputs: bool = bool(keep_outputs)
         self._cancel: threading.Event = threading.Event()
         self._current_job_id: str | None = None
 
@@ -198,7 +202,7 @@ class BenchmarkRunner:
                     break
                 outcomes.append(self._run_task(idx, len(tasks), task, work_dir, duration))
         finally:
-            if self._work_dir is None:
+            if self._work_dir is None and not self._keep_outputs:
                 shutil.rmtree(work_dir, ignore_errors=True)
             if self._owns_prep:
                 self.prep.shutdown(wait=False)
@@ -229,7 +233,14 @@ class BenchmarkRunner:
         record = self._make_record(task, job, tel, wall, duration)
         if self.store is not None:
             self.store.add(record)
-        return BenchmarkOutcome(spec.id, spec.name, record, None)
+        return BenchmarkOutcome(
+            spec.id,
+            spec.name,
+            record,
+            None,
+            manifest_path=job.result.manifest_path if self._keep_outputs else None,
+            input_file=str(self.input_file) if self._keep_outputs else None,
+        )
 
     @staticmethod
     def _make_record(

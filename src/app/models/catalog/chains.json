@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "schema_version": 1,
+      "id": "clean_studio_vocal",
+      "name": "Clean Studio Vocal",
+      "description": "Extract vocals, remove room reverb and background noise, then normalize to -16 LUFS.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "separate",
+          "step_id": "extract_vocals",
+          "model_id": "dynamic.pymss_engine.bs_roformer.model_bs_roformer_ep_317_sdr_12.9755",
+          "stem_selector": "vocals"
+        },
+        {
+          "kind": "separate",
+          "step_id": "dereverb",
+          "model_id": "dynamic.pymss_engine.mel_band_roformer.dereverb_mel_band_roformer_anvuew_sdr_19.1729",
+          "stem_selector": "noreverb"
+        },
+        {
+          "kind": "separate",
+          "step_id": "denoise",
+          "model_id": "dynamic.pymss_engine.mel_band_roformer.denoise_mel_band_roformer_aufr33_sdr_27.9959",
+          "stem_selector": "dry"
+        },
+        {
+          "kind": "dsp",
+          "step_id": "normalize_lufs",
+          "dsp": {
+            "operation": "loudness_normalize",
+            "params": {
+              "target_lufs": -16.0,
+              "true_peak_ceiling_dbtp": -1.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "karaoke_clean_inst",
+      "name": "Karaoke Clean Instrumental",
+      "description": "Extract clean instrumental and apply second-pass de-bleed cleanup.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "separate",
+          "step_id": "extract_instrumental",
+          "model_id": "dynamic.pymss_engine.mel_band_roformer.mel_band_roformer_instrumental_becruily",
+          "stem_selector": "instrumental"
+        },
+        {
+          "kind": "separate",
+          "step_id": "debleed_instrumental",
+          "model_id": "dynamic.pymss_engine.mel_band_roformer.mel_band_roformer_denoise_debleed_gabox",
+          "stem_selector": "instrumental"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "demo_rescue",
+      "name": "Low-Quality MP3 / Demo Rescue",
+      "description": "Restore compressed/bandwidth-limited audio with Apollo, trim edge silence, and normalize to -14 LUFS.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "separate",
+          "step_id": "apollo_restore",
+          "model_id": "dynamic.pymss_engine.apollo.apollo_lq_mp3_restoration",
+          "stem_selector": "restored"
+        },
+        {
+          "kind": "dsp",
+          "step_id": "trim_silence",
+          "dsp": {
+            "operation": "trim_silence",
+            "params": {
+              "threshold_db": -50.0,
+              "pad_ms": 50.0,
+              "fade_ms": 15.0,
+              "mode": "both"
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "normalize_master",
+          "dsp": {
+            "operation": "loudness_normalize",
+            "params": {
+              "target_lufs": -14.0,
+              "true_peak_ceiling_dbtp": -1.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "voice_podcast_cleanup",
+      "name": "Voice / Podcast Cleanup",
+      "description": "Denoise speech, remove room echo, cut sub-80 Hz rumble, and normalize to -16 LUFS.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "separate",
+          "step_id": "denoise_voice",
+          "model_id": "dynamic.pymss_engine.mel_band_roformer.denoise_mel_band_roformer_aufr33_sdr_27.9959",
+          "stem_selector": "dry"
+        },
+        {
+          "kind": "separate",
+          "step_id": "dereverb_voice",
+          "model_id": "dynamic.pymss_engine.bs_roformer.dereverb_bs_roformer_anvuew_sdr_22.5050",
+          "stem_selector": "noreverb"
+        },
+        {
+          "kind": "dsp",
+          "step_id": "highpass_80hz",
+          "dsp": {
+            "operation": "highpass",
+            "params": {
+              "cutoff_hz": 80.0,
+              "remove_dc": true
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "normalize_podcast",
+          "dsp": {
+            "operation": "loudness_normalize",
+            "params": {
+              "target_lufs": -16.0,
+              "true_peak_ceiling_dbtp": -1.0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

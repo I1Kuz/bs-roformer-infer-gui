@@ -25,6 +25,8 @@ class QueuePanel(ttk.LabelFrame):
         self.queue_manager: QueueManager | None = None
 
         self.on_files_dropped: Callable[[list[str]], None] | None = None
+        self.on_listen_job: Callable[[Job], None] | None = None
+        self.on_analyze_job: Callable[[Job], None] | None = None
 
         # -------------------------------------------------------------
         # Action Toolbar
@@ -112,6 +114,7 @@ class QueuePanel(ttk.LabelFrame):
         # Context Menu & shortcuts
         self.context_menu: tk.Menu = tk.Menu(self, tearoff=0)
         _ = self.tree.bind("<Button-3>", self._show_context_menu)
+        _ = self.tree.bind("<Double-1>", self._on_double_click)
         _ = self.tree.bind("<Delete>", lambda _: self._on_remove())
 
         self._update_empty_state()
@@ -184,9 +187,37 @@ class QueuePanel(ttk.LabelFrame):
                 self.context_menu.add_command(label=t.queue.action_reveal_input, command=self._on_reveal)
 
                 if job.status == JobStatus.FINISHED:
+                    if self.on_listen_job is not None:
+                        self.context_menu.add_command(label=t.queue.action_listen, command=self._on_listen)
+                    if self.on_analyze_job is not None:
+                        self.context_menu.add_command(label=t.queue.action_analyze, command=self._on_analyze)
                     self.context_menu.add_command(label=t.queue.action_open_output, command=self._on_reveal_output)
 
                 self.context_menu.post(event.x_root, event.y_root)
+
+    def _on_double_click(self, event: tk.Event[Any]) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        job = self.jobs.get(iid)
+        if job is not None and job.status == JobStatus.FINISHED and self.on_listen_job is not None:
+            self.on_listen_job(job)
+
+    def _on_listen(self) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            return
+        job = self.jobs.get(selection[0])
+        if job is not None and job.status == JobStatus.FINISHED and self.on_listen_job is not None:
+            self.on_listen_job(job)
+
+    def _on_analyze(self) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            return
+        job = self.jobs.get(selection[0])
+        if job is not None and self.on_analyze_job is not None:
+            self.on_analyze_job(job)
 
     def _on_cancel_transform(self) -> None:
         selection = self.tree.selection()

@@ -5,9 +5,11 @@ import tkinter as tk
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, final
+from typing import Any, cast, final
 
 from app.audio.scanner import SUPPORTED_AUDIO_PATTERNS, SUPPORTED_EXTENSIONS, scan_audio_files
+from app.audio_engine.client import AudioPlayerClient
+from app.audio_engine.contracts import MixerSessionRequest, build_session_from_job, build_session_from_manifest
 from app.core.hardware import HardwareDetector
 from app.core.i18n import (
     LANGUAGE_DISPLAY_NAMES,
@@ -30,8 +32,10 @@ from app.gui.styles import (
     apply_theme,
 )
 from app.gui.utils import apply_dark_titlebar
+from app.gui.widgets.audio_lab_panel import AudioLabPanel
 from app.gui.widgets.model_params_panel import ModelParamsPanel, compact_overrides, resolve_export_selection
 from app.gui.widgets.queue_panel import QueuePanel
+from app.gui.widgets.stem_mixer_panel import StemMixerPanel
 from app.inference.benchmark_runner import BenchmarkTask
 from app.inference.contracts import (
     ArtifactPolicy,
@@ -101,6 +105,7 @@ class MainWindow(tk.Tk):
         self.benchmark_store = BenchmarkStore(self.model_manager.get_managed_cache_dir().parent / "benchmarks.json")
         self.model_manager.set_measured_vram_provider(self._measured_vram_for)
         self.queue_manager = QueueManager(self.settings, self._on_job_updated)
+        self.player_client = AudioPlayerClient()
         self._status_refresh_lock: threading.Lock = threading.Lock()
         self._status_refresh_inflight: bool = False
         self._status_refresh_rerun: bool = False
@@ -134,7 +139,10 @@ class MainWindow(tk.Tk):
 
     def _poll_queue(self) -> None:
         self.queue_manager.process_ui_events()
-        _ = self.after(100, self._poll_queue)
+        mixer = getattr(self, "mixer_panel", None)
+        if mixer is not None:
+            mixer.poll_player_events()
+        _ = self.after(50, self._poll_queue)
 
     # ------------------------------------------------------------------
     # Startup sequence
@@ -273,9 +281,20 @@ class MainWindow(tk.Tk):
         self.btn_help.pack(side="left")
 
         # -------------------------------------------------------------
+        # Workspace Mode Tabs ("Separate & Mix" | "AI Audio Lab")
+        # -------------------------------------------------------------
+        self.workspace_tabs = ttk.Notebook(main_frame)
+        self.workspace_tabs.pack(fill="both", expand=True)
+        self.separate_tab = ttk.Frame(self.workspace_tabs, padding=(2, 6, 2, 2))
+        self.lab_tab = ttk.Frame(self.workspace_tabs, padding=(4, 8, 4, 4))
+        self.workspace_tabs.add(self.separate_tab, text=t.lab.tab_separate)
+        self.workspace_tabs.add(self.lab_tab, text=t.lab.tab_lab)
+        sep_root = self.separate_tab
+
+        # -------------------------------------------------------------
         # 2. Files & Folders Section
         # -------------------------------------------------------------
-        self.io_frame = ttk.LabelFrame(main_frame, text=t.folders.frame_title, padding=10)
+        self.io_frame = ttk.LabelFrame(sep_root, text=t.folders.frame_title, padding=10)
         self.io_frame.pack(fill="x", pady=(0, 10))
 
         # Input folder row
@@ -353,7 +372,7 @@ class MainWindow(tk.Tk):
         # -------------------------------------------------------------
         # 3. Model Information Card
         # -------------------------------------------------------------
-        self.model_frame = ttk.LabelFrame(main_frame, text=t.model.frame_title, padding=12)
+        self.model_frame = ttk.LabelFrame(sep_root, text=t.model.frame_title, padding=12)
         self.model_frame.pack(fill="x", pady=(0, 10))
 
         model_content = ttk.Frame(self.model_frame)
@@ -410,7 +429,7 @@ class MainWindow(tk.Tk):
         # -------------------------------------------------------------
         # 4. Settings Section (2x2 Grid + Overlap Slider)
         # -------------------------------------------------------------
-        self.adv_frame = ttk.LabelFrame(main_frame, text=t.settings.frame_title, padding=10)
+        self.adv_frame = ttk.LabelFrame(sep_root, text=t.settings.frame_title, padding=10)
         self.adv_frame.pack(fill="x", pady=(0, 10))
 
         # Grid row 0
@@ -577,7 +596,7 @@ class MainWindow(tk.Tk):
         # 4b. Per-architecture parameters, presets & export stems
         # -------------------------------------------------------------
         self.params_panel = ModelParamsPanel(
-            main_frame,
+            sep_root,
             on_values_changed=self._on_model_params_changed,
             on_preset_selected=self._apply_preset,
             on_reset=self._reset_model_params,
@@ -588,8 +607,16 @@ class MainWindow(tk.Tk):
         # -------------------------------------------------------------
         # 6. Action Bar & Transform Control (anchored to bottom of main_frame)
         # -------------------------------------------------------------
-        action_bar = ttk.Frame(main_frame)
+        action_bar = ttk.Frame(sep_root)
         action_bar.pack(side="bottom", fill="x", pady=(8, 0))
+
+        self.btn_toggle_mixer = ttk.Button(
+            action_bar,
+            text=t.preview.btn_mixer,
+            command=self._toggle_mixer_panel,
+            style="Action.TButton",
+        )
+        self.btn_toggle_mixer.pack(side="left")
 
         self.btn_start = ttk.Button(
             action_bar,
@@ -601,12 +628,39 @@ class MainWindow(tk.Tk):
         self.btn_start.pack(side="right")
 
         # -------------------------------------------------------------
+        # 5b. Audio Preview & Stem Mixer (dockable above action_bar)
+        # -------------------------------------------------------------
+        self.mixer_panel = StemMixerPanel(
+            sep_root,
+            client=self.player_client,
+            initial_master_volume=self.settings.preview_master_volume,
+            initial_level_match=self.settings.preview_level_match,
+            on_settings_changed=self._on_mixer_settings_changed,
+            on_close_requested=lambda: self._show_mixer_panel(False),
+        )
+        self._mixer_visible: bool = False
+
+        # -------------------------------------------------------------
         # 5. Processing Queue Section (takes all remaining space)
         # -------------------------------------------------------------
-        self.queue_panel = QueuePanel(main_frame)
+        self.queue_panel = QueuePanel(sep_root)
         self.queue_panel.queue_manager = self.queue_manager
         self.queue_panel.on_files_dropped = self._on_paths_dropped
+        self.queue_panel.on_listen_job = self._open_job_in_mixer
+        self.queue_panel.on_analyze_job = self._analyze_job_in_lab
         self.queue_panel.pack(fill="both", expand=True, pady=(0, 4))
+
+        # -------------------------------------------------------------
+        # AI Audio Lab Workspace Tab
+        # -------------------------------------------------------------
+        self.lab_panel = AudioLabPanel(
+            self.lab_tab,
+            settings_manager=self.settings_manager,
+            model_manager=self.model_manager,
+            queue_manager=self.queue_manager,
+            on_open_session=self._open_session_in_mixer,
+        )
+        self.lab_panel.pack(fill="both", expand=True)
 
     # ------------------------------------------------------------------
     # Settings & Localization
@@ -651,6 +705,11 @@ class MainWindow(tk.Tk):
         self.params_panel.refresh_translations()
 
         self.queue_panel.refresh_translations()
+        _ = self.btn_toggle_mixer.config(text=t.preview.btn_mixer)
+        self.mixer_panel.refresh_translations()
+        _ = cast(Any, self.workspace_tabs).tab(self.separate_tab, text=t.lab.tab_separate)
+        _ = cast(Any, self.workspace_tabs).tab(self.lab_tab, text=t.lab.tab_lab)
+        self.lab_panel.refresh_translations()
         self._update_start_button()
         self._update_model_card()
         _ = self.hw_label.config(text=self.hardware.get_display_string())
@@ -978,6 +1037,7 @@ class MainWindow(tk.Tk):
             store=self.benchmark_store,
             is_queue_busy=self._queue_busy,
             on_finished=self._update_model_card,
+            on_open_in_mixer=self._open_manifest_in_mixer,
             initial_dir=self.settings.input_folder,
         )
         _ = dlg.grab_set()
@@ -1270,8 +1330,71 @@ class MainWindow(tk.Tk):
             t = get_translations()
             self.status_var.set(t.queue.ready)
 
+    def _show_mixer_panel(self, show: bool) -> None:
+        mixer = getattr(self, "mixer_panel", None)
+        if mixer is None:
+            return
+        if show and not self._mixer_visible:
+            mixer.pack(side="bottom", fill="x", before=self.queue_panel, pady=(4, 0))
+            self._mixer_visible = True
+        elif not show and self._mixer_visible:
+            mixer.pack_forget()
+            self._mixer_visible = False
+
+    def _toggle_mixer_panel(self) -> None:
+        self._show_mixer_panel(not getattr(self, "_mixer_visible", False))
+
+    def _on_mixer_settings_changed(self, master_vol: float, level_match: bool) -> None:
+        self.settings.preview_master_volume = max(0.0, min(1.0, float(master_vol)))
+        self.settings.preview_level_match = bool(level_match)
+        self.settings_manager.save()
+
+    def _open_job_in_mixer(self, job: Job) -> None:
+        meta = self.model_manager.get_model(job.model_id)
+        try:
+            req = build_session_from_job(job, model_display_name=meta.name if meta else job.model_id)
+        except Exception as exc:
+            t = get_translations().preview
+            _ = messagebox.showerror(t.err_title, str(exc), parent=self)
+            return
+        self._show_mixer_panel(True)
+        self.mixer_panel.load_session(req, default_save_dir=job.output_dir)
+
+    def _open_manifest_in_mixer(self, manifest_path: Path, original_file: Path | None = None) -> None:
+        try:
+            req = build_session_from_manifest(manifest_path, original_override=original_file)
+        except Exception as exc:
+            t = get_translations().preview
+            _ = messagebox.showerror(t.err_title, str(exc), parent=self)
+            return
+        self._show_mixer_panel(True)
+        self.mixer_panel.load_session(req, default_save_dir=str(manifest_path.parent))
+
+    def _open_session_in_mixer(self, req: MixerSessionRequest, save_dir: str | None = None) -> None:
+        _ = cast(Any, self.workspace_tabs).select(self.separate_tab)
+        self._show_mixer_panel(True)
+        self.mixer_panel.load_session(req, default_save_dir=save_dir or "")
+
+    def _analyze_job_in_lab(self, job: Job) -> None:
+        target_path = Path(job.input_file)
+        if job.result is not None:
+            files = (*job.result.created_files, *job.result.existing_files)
+            if files:
+                cand = Path(files[0].path)
+                if cand.is_file():
+                    target_path = cand
+        _ = cast(Any, self.workspace_tabs).select(self.lab_tab)
+        self.lab_panel.load_and_analyze_file(target_path)
+
     def destroy(self) -> None:
         with self._status_refresh_lock:
             self._closing = True
+        lab = getattr(self, "lab_panel", None)
+        if lab is not None:
+            lab.close()
+        mixer = getattr(self, "mixer_panel", None)
+        if mixer is not None:
+            mixer.shutdown()
+        self.player_client.stop()
         self.queue_manager.stop()
         super().destroy()

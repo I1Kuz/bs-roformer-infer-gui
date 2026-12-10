@@ -43,8 +43,11 @@ echo Running PyInstaller (thin GUI bundle; ML packages live in external runtime)
     --exclude-module demucs ^
     --exclude-module soxr ^
     --exclude-module soundfile ^
+    --exclude-module sounddevice ^
     --exclude-module numpy ^
     --exclude-module scipy ^
+    --exclude-module librosa ^
+    --exclude-module numba ^
     --exclude-module yaml ^
     --exclude-module requests ^
     src\app\main.py

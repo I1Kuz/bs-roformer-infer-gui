@@ -147,3 +147,8 @@ def get_resources_dir() -> Path:
 def get_worker_script_path() -> Path:
     """Returns the absolute path to worker_process.py, handling PyInstaller packaging."""
     return get_src_dir() / "app" / "inference" / "worker_process.py"
+
+
+def get_player_script_path() -> Path:
+    """Returns the absolute path to audio_engine/player_process.py, handling PyInstaller packaging."""
+    return get_src_dir() / "app" / "audio_engine" / "player_process.py"

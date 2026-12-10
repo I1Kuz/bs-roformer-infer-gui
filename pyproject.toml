@@ -19,6 +19,7 @@ dependencies = [
     "requests>=2.31.0",
     "torch",
     "torchaudio",
+    "sounddevice>=0.5.0",
 ]
 
 [dependency-groups]
