@@ -1204,4 +1204,321 @@ def test_step0_frozen_exe_never_self_spawns_worker(tmp_path: Path, monkeypatch: 
         assert exc_rt.value.code == "MISSING_RUNTIME"
 
 
+def test_hub_artifact_download_cancel_and_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ArtifactStore supports stdlib urllib fallback (no requests in frozen GUI), mid-stream cancel, lock protection, and safe cache deletion."""
+    import builtins
+    import io
+    import urllib.request
+
+    from app.inference.file_lock import ExclusiveFileLock
+    from app.models.contracts import WeightsState
+
+    payload = b"hub-model-weights-" * 4096
+    schema, presets = parameter_schema_for_arch("bs_roformer")
+    spec = ModelSpec(
+        schema_version=SCHEMA_VERSION,
+        id="pymss.hub_dl_test",
+        revision="1.0.0",
+        name="Hub Download Test",
+        architecture="bs_roformer",
+        backend_id="pymss_engine",
+        source=ModelSource.BUILTIN,
+        integrity_level=IntegrityLevel.SHA256,
+        stems=("vocals", "instrumental"),
+        derived_outputs=(),
+        audio_contract=AudioContractSpec(native_sample_rate=44100, canonical_channels=2, supported_channels=("mono", "stereo")),
+        device_support=DeviceSupportSpec(supports_cuda=True, supports_cpu=True),
+        parameter_schema=schema,
+        presets=presets,
+        measured_benchmarks=(),
+        artifacts=(
+            ArtifactSpec(
+                role="weights",
+                filename="hub_weights.ckpt",
+                size_bytes=len(payload),
+                sha256=_sha256_bytes(payload),
+                provider="direct_url",
+                urls=("https://example.invalid/hub_weights.ckpt",),
+            ),
+        ),
+    )
+
+    # Simulate frozen GUI env where `requests` is excluded
+    real_import = builtins.__import__
+
+    def _no_requests(name: str, globals: Any = None, locals: Any = None, fromlist: tuple[str, ...] = (), level: int = 0) -> Any:
+        if name == "requests":
+            raise ModuleNotFoundError("No module named 'requests'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _no_requests)
+
+    cancel_evt = threading.Event()
+    chunks_delivered = 0
+
+    class _FakeResp:
+        def __init__(self, trigger_cancel: bool) -> None:
+            self._buf = io.BytesIO(payload)
+            self._trigger_cancel = trigger_cancel
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def read(self, n: int = 65536) -> bytes:
+            nonlocal chunks_delivered
+            chunk = self._buf.read(min(n, 8192))
+            chunks_delivered += 1
+            if self._trigger_cancel and chunks_delivered >= 2:
+                cancel_evt.set()
+            return chunk
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    store = ArtifactStore(managed_root=tmp_path / "managed_store")
+
+    # 1. Mid-stream cancel cleans up .part/.partial and leaves MISSING
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=60: _FakeResp(trigger_cancel=True))
+    with pytest.raises(ArtifactError) as exc_cancel:
+        _ = store.resolve(spec, offline_mode=False, cancel_event=cancel_evt)
+    assert exc_cancel.value.code == "DOWNLOAD_CANCELLED"
+    assert store.inspect_weights_state(spec, verify_sha256=False) == WeightsState.MISSING
+    assert store.managed_cache_bytes() == 0
+
+    # 2. Full download via urllib succeeds, updates managed size, lock blocks delete while in use, then delete frees bytes
+    cancel_evt.clear()
+    progress_events: list[tuple[str, float, str]] = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout=60: _FakeResp(trigger_cancel=False))
+    resolved = store.resolve(
+        spec,
+        offline_mode=False,
+        progress_cb=lambda s, p, txt: progress_events.append((s, p, txt)),
+        cancel_event=cancel_evt,
+    )
+    assert resolved.primary_weights.is_file()
+    assert len(progress_events) > 0
+    detail = store.inspect_storage_detail(spec, verify_sha256=True)
+    assert detail.weights_state == WeightsState.PRESENT
+    assert detail.location == "managed"
+    assert detail.managed_bytes == len(payload)
+    assert store.managed_cache_bytes() == len(payload)
+
+    dl_lock = store._safe_model_rev_dir(spec) / ".download.lock"  # pyright: ignore[reportPrivateUsage]
+    with ExclusiveFileLock(dl_lock, timeout_sec=1.0), pytest.raises(ArtifactError) as exc_busy:
+        _ = store.delete_managed_artifacts(spec)
+    assert exc_busy.value.code == "ARTIFACT_IN_USE"
+
+    freed = store.delete_managed_artifacts(spec)
+    assert freed == len(payload)
+    assert store.managed_cache_bytes() == 0
+    assert store.inspect_weights_state(spec, verify_sha256=False) == WeightsState.MISSING
+
+
+def test_hub_model_manager_download_delete_and_device_compat(tmp_path: Path) -> None:
+    """ModelManager exposes hub download, safe managed deletion without erasing legacy cache, and VRAM compatibility checks."""
+    from app.models.contracts import BackendState, DeviceCompatibility, WeightsState
+
+    w_bytes = b"legacy-and-managed-weight"
+    legacy_dir = tmp_path / "legacy_cache" / "htdemucs"
+    legacy_dir.mkdir(parents=True)
+
+    payload_store: dict[str, bytes] = {}
+
+    def _fake_dl(urls: Any, dest_part: Path, progress_cb: Any) -> None:
+        _ = urls
+        data = payload_store["bytes"]
+        _ = dest_part.write_bytes(data)
+        if progress_cb is not None:
+            progress_cb("downloading", 1.0, "100%")
+
+    store = ArtifactStore(managed_root=tmp_path / "managed", legacy_cache_dirs=(legacy_dir.parent,), downloader=_fake_dl)
+    mm = ModelManager(artifact_store=store, local_store=LocalModelStore(models_root=tmp_path / "models_root"))
+    mm.apply_runtime_probe(["demucs_infer"])
+
+    ht_spec = mm.specs["demucs.htdemucs"]
+    expected_name = ht_spec.artifacts[0].filename
+    # Point test artifact to tiny deterministic payload via synthetic custom catalog test? Better: patch htdemucs spec size/sha in-memory for download check
+    schema, presets = parameter_schema_for_arch("bs_roformer")
+    tiny_spec = ModelSpec(
+        schema_version=SCHEMA_VERSION,
+        id="pymss.hub_mgr_test",
+        revision="1.0.0",
+        name="Hub Mgr Test",
+        architecture="bs_roformer",
+        backend_id="pymss_engine",
+        source=ModelSource.BUILTIN,
+        integrity_level=IntegrityLevel.SHA256,
+        stems=("vocals",),
+        derived_outputs=(),
+        audio_contract=AudioContractSpec(native_sample_rate=44100, canonical_channels=2, supported_channels=("mono", "stereo")),
+        device_support=DeviceSupportSpec(supports_cuda=True, supports_cpu=True, measured_min_vram_gb=6.0),
+        parameter_schema=schema,
+        presets=presets,
+        measured_benchmarks=(),
+        artifacts=(
+            ArtifactSpec(
+                role="weights",
+                filename=expected_name,
+                size_bytes=len(w_bytes),
+                sha256=_sha256_bytes(w_bytes),
+                provider="direct_url",
+                urls=("https://example.invalid/w.ckpt",),
+            ),
+        ),
+        legacy_ids=("htdemucs",),
+    )
+    payload_store["bytes"] = w_bytes
+    mm.specs[tiny_spec.id] = tiny_spec
+    mm.models[tiny_spec.id] = ModelMetadata(
+        id=tiny_spec.id,
+        name=tiny_spec.name,
+        category="Vocals / Stems",
+        stems=["vocals"],
+        checkpoint=expected_name,
+        installed=False,
+        architecture=tiny_spec.architecture,
+        backend_id=tiny_spec.backend_id,
+        size_bytes=len(w_bytes),
+        source=tiny_spec.source.value,
+    )
+
+    info_before = mm.get_model_hub_info(tiny_spec.id, cuda_available=True, vram_gb=4.0)
+    assert info_before is not None
+    assert info_before.weights_state == WeightsState.MISSING
+    assert info_before.backend_state == BackendState.MISSING_DEPENDENCY
+    assert info_before.device_compatibility == DeviceCompatibility.INSUFFICIENT_VRAM_WARNING
+
+    # Download into managed store first, then simulate pre-existing legacy copy as well:
+    # deleting managed cache must keep legacy untouched and fall back cleanly to legacy.
+    _ = mm.download_model(tiny_spec.id)
+    assert mm.models[tiny_spec.id].installed is True
+    assert mm.models[tiny_spec.id].storage_location == "managed"
+    assert mm.get_managed_cache_bytes() == len(w_bytes)
+    _ = (legacy_dir / expected_name).write_bytes(w_bytes)
+
+    freed = mm.delete_model_cache(tiny_spec.id)
+    assert freed == len(w_bytes)
+    assert mm.get_managed_cache_bytes() == 0
+    assert (legacy_dir / expected_name).is_file()
+    assert mm.models[tiny_spec.id].installed is True
+    assert mm.models[tiny_spec.id].storage_location == "legacy"
+
+    info_after = mm.get_model_hub_info(tiny_spec.id, cuda_available=True, vram_gb=8.0)
+    assert info_after is not None
+    assert info_after.device_compatibility == DeviceCompatibility.COMPATIBLE
+
+
+def test_hub_gui_dialog_details_filter_download_and_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tk_root: Any,
+) -> None:
+    """ModelSelectorDialog Hub renders details, downloads via worker thread, filters Only Installed, and deletes cache."""
+    import time
+    from tkinter import messagebox
+
+    from app.gui.dialogs.model_selector import ModelSelectorDialog
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    w_bytes = b"gui-hub-weights-bytes-" * 64
+
+    def _fake_dl(urls: Any, dest_part: Path, progress_cb: Any) -> None:
+        _ = urls
+        _ = dest_part.write_bytes(w_bytes)
+        if progress_cb is not None:
+            progress_cb("downloading", 1.0, "100% (0.1 / 0.1 MB)")
+
+    store = ArtifactStore(managed_root=tmp_path / "managed_gui", downloader=_fake_dl)
+    mm = ModelManager(artifact_store=store, local_store=LocalModelStore(models_root=tmp_path / "models_root"))
+    mm.apply_runtime_probe(["pymss_engine", "demucs_infer"])
+
+    schema, presets = parameter_schema_for_arch("bs_roformer")
+    hub_spec = ModelSpec(
+        schema_version=SCHEMA_VERSION,
+        id="pymss.gui_hub_item",
+        revision="1.0.0",
+        name="GUI Hub Model",
+        architecture="bs_roformer",
+        backend_id="pymss_engine",
+        source=ModelSource.BUILTIN,
+        integrity_level=IntegrityLevel.SHA256,
+        stems=("vocals",),
+        derived_outputs=(),
+        audio_contract=AudioContractSpec(native_sample_rate=44100, canonical_channels=2, supported_channels=("mono", "stereo")),
+        device_support=DeviceSupportSpec(supports_cuda=True, supports_cpu=True),
+        parameter_schema=schema,
+        presets=presets,
+        measured_benchmarks=(),
+        artifacts=(
+            ArtifactSpec(
+                role="weights",
+                filename="gui_hub.ckpt",
+                size_bytes=len(w_bytes),
+                sha256=_sha256_bytes(w_bytes),
+                provider="direct_url",
+                urls=("https://example.invalid/gui_hub.ckpt",),
+            ),
+        ),
+    )
+    mm.specs[hub_spec.id] = hub_spec
+    mm.models[hub_spec.id] = ModelMetadata(
+        id=hub_spec.id,
+        name=hub_spec.name,
+        category="Vocals / Stems",
+        stems=["vocals"],
+        checkpoint="gui_hub.ckpt",
+        installed=False,
+        architecture=hub_spec.architecture,
+        backend_id=hub_spec.backend_id,
+        size_bytes=len(w_bytes),
+        source=hub_spec.source.value,
+    )
+
+    changed_calls = 0
+
+    def _on_changed() -> None:
+        nonlocal changed_calls
+        changed_calls += 1
+
+    dlg = ModelSelectorDialog(
+        tk_root,
+        mm,
+        hub_spec.id,
+        cuda_available=True,
+        vram_gb=8.0,
+        on_models_changed=_on_changed,
+    )
+    try:
+        assert "GUI Hub Model" in dlg.detail_title_var.get()
+        assert "CUDA" in dlg.detail_device_var.get()
+        assert str(dlg.btn_download["state"]) == "normal"
+        assert str(dlg.btn_delete_cache["state"]) == "disabled"
+
+        dlg._on_download()  # pyright: ignore[reportPrivateUsage]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and dlg._downloading_model_id is not None:  # pyright: ignore[reportPrivateUsage]
+            tk_root.update()
+            time.sleep(0.02)
+        tk_root.update()
+
+        assert mm.models[hub_spec.id].installed is True
+        assert str(dlg.btn_delete_cache["state"]) == "normal"
+        assert changed_calls >= 1
+
+        # Filter to Installed only -> Hub item stays visible
+        dlg.only_installed_var.set(True)
+        dlg._populate()  # pyright: ignore[reportPrivateUsage]
+        assert dlg.tree.exists(hub_spec.id)
+
+        # Delete cached weights via dialog flow
+        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_kw: True)
+        dlg._on_delete_cache()  # pyright: ignore[reportPrivateUsage]
+        tk_root.update()
+        assert mm.models[hub_spec.id].installed is False
+        assert not dlg.tree.exists(hub_spec.id)  # Filtered out by Only Installed after deletion
+    finally:
+        dlg.destroy()
+
+
 

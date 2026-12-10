@@ -1,13 +1,26 @@
+import os
+import queue
+import sys
+import threading
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import final
+from typing import Any, final
 
 from app.core.i18n import get_translations
-from app.gui.styles import COLOR_BG_DARK
+from app.gui.styles import (
+    COLOR_BG_DARK,
+    COLOR_STATUS_DANGER,
+    COLOR_STATUS_SUCCESS,
+    COLOR_STATUS_WARNING,
+    COLOR_TEXT_MUTED,
+)
 from app.gui.utils import apply_dark_titlebar
+from app.inference.artifacts import ArtifactError
+from app.models.contracts import BackendState, DeviceCompatibility, ModelSource, WeightsState
 from app.models.local_store import LocalImportError, LocalStoragePolicy
-from app.models.manager import ModelManager, ModelMetadata
+from app.models.manager import ModelHubInfo, ModelManager, ModelMetadata
 
 _LOCAL_ARCHITECTURES: tuple[str, ...] = (
     "mel_band_roformer",
@@ -23,7 +36,10 @@ _LOCAL_ARCHITECTURES: tuple[str, ...] = (
 def _format_size(size_bytes: int) -> str:
     if size_bytes <= 0:
         return "-"
-    mb = size_bytes / (1024 * 1024)
+    kb = size_bytes / 1024
+    if kb < 1024:
+        return f"{max(1, round(kb))} KB"
+    mb = kb / 1024
     if mb >= 1024:
         return f"{mb / 1024:.2f} GB"
     return f"{mb:.0f} MB"
@@ -163,21 +179,30 @@ class LocalModelImportDialog(tk.Toplevel):
 
 @final
 class ModelSelectorDialog(tk.Toplevel):
-    def __init__(self, parent: tk.Tk | tk.Toplevel, model_manager: ModelManager, current_model_id: str) -> None:
+    def __init__(
+        self,
+        parent: tk.Tk | tk.Toplevel,
+        model_manager: ModelManager,
+        current_model_id: str,
+        *,
+        cuda_available: bool = False,
+        vram_gb: float = 0.0,
+        on_models_changed: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.withdraw()
         t = get_translations()
         self.title(t.model_dialog.title)
 
         parent.update_idletasks()
-        pw = max(720, parent.winfo_width())
-        ph = max(500, parent.winfo_height())
-        width = min(1040, max(780, int(pw * 0.9)))
-        height = min(640, max(440, int(ph * 0.78)))
+        pw = max(780, parent.winfo_width())
+        ph = max(560, parent.winfo_height())
+        width = min(1120, max(860, int(pw * 0.92)))
+        height = min(720, max(540, int(ph * 0.84)))
         x = max(0, parent.winfo_x() + (pw - width) // 2)
         y = max(0, parent.winfo_y() + (ph - height) // 2)
         self.geometry(f"{width}x{height}+{x}+{y}")
-        self.minsize(min(680, width), min(380, height))
+        self.minsize(min(740, width), min(460, height))
 
         self.transient(parent)
         _ = self.grab_set()
@@ -189,18 +214,28 @@ class ModelSelectorDialog(tk.Toplevel):
         self.selected_model_id: str = current_model_id
         self._highlight_model_id: str | None = None
         self.active_model_removed: bool = False
+        self._cuda_available: bool = cuda_available
+        self._vram_gb: float = vram_gb
+        self._on_models_changed: Callable[[], None] | None = on_models_changed
+
+        self._download_thread: threading.Thread | None = None
+        self._download_cancel_event: threading.Event | None = None
+        self._downloading_model_id: str | None = None
+        self._hub_events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._closing: bool = False
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         lbl = ttk.Label(self, text=t.model_dialog.title, font=("-size", 12, "-weight", "bold"))
         lbl.pack(pady=(10, 6))
 
-        # Search + Category Filter Bar
+        # Search + Category + Installed Filter Bar + Cache Summary
         filter_frame = ttk.Frame(self)
         filter_frame.pack(fill="x", padx=10, pady=(0, 6))
 
         ttk.Label(filter_frame, text=t.model_dialog.search_label).pack(side="left", padx=(0, 6))
         self.search_var = tk.StringVar(value="")
-        search_entry = ttk.Entry(filter_frame, textvariable=self.search_var, width=28)
-        search_entry.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        search_entry = ttk.Entry(filter_frame, textvariable=self.search_var, width=26)
+        search_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
         _ = self.search_var.trace_add("write", self._on_search_changed)
 
         ttk.Label(filter_frame, text=f"{t.model_dialog.col_category}:").pack(side="left", padx=(0, 6))
@@ -210,10 +245,30 @@ class ModelSelectorDialog(tk.Toplevel):
             textvariable=self.category_var,
             state="readonly",
             values=self._build_category_values(),
-            width=20,
+            width=18,
         )
-        self.cat_combo.pack(side="left")
+        self.cat_combo.pack(side="left", padx=(0, 10))
         _ = self.cat_combo.bind("<<ComboboxSelected>>", lambda _: self._populate())
+
+        self.only_installed_var = tk.BooleanVar(value=False)
+        self.chk_only_installed = ttk.Checkbutton(
+            filter_frame,
+            text=t.model_dialog.only_installed,
+            variable=self.only_installed_var,
+            command=self._populate,
+        )
+        self.chk_only_installed.pack(side="left", padx=(0, 10))
+
+        self.cache_lbl_var = tk.StringVar(value="")
+        ttk.Label(filter_frame, textvariable=self.cache_lbl_var, foreground=COLOR_TEXT_MUTED).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(
+            filter_frame,
+            text=t.model_dialog.btn_open_cache,
+            style="Compact.TButton",
+            command=self._on_open_cache,
+        ).pack(side="left")
 
         # Model Table
         tree_frame = ttk.Frame(self)
@@ -236,7 +291,7 @@ class ModelSelectorDialog(tk.Toplevel):
         _ = self.tree.column("Category", stretch=False, width=130, minwidth=100)
         _ = self.tree.column("Stems", stretch=False, width=135, minwidth=100)
         _ = self.tree.column("Size", stretch=False, width=75, minwidth=65, anchor="e")
-        _ = self.tree.column("Installed", stretch=False, width=130, minwidth=110)
+        _ = self.tree.column("Installed", stretch=False, width=135, minwidth=110)
 
         def _scroll_tree(*args: str) -> None:
             _ = self.tree.tk.call(str(self.tree), "yview", *args)
@@ -246,10 +301,48 @@ class ModelSelectorDialog(tk.Toplevel):
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         _ = self.tree.bind("<Double-1>", lambda _: self._on_select())
-        _ = self.tree.bind("<<TreeviewSelect>>", lambda _: self._update_remove_button())
+        _ = self.tree.bind("<<TreeviewSelect>>", lambda _: self._update_hub_panel())
 
+        # Model Details & Storage / Compatibility Panel
+        details_frame = ttk.LabelFrame(self, text=t.model_dialog.details_title, padding=8)
+        details_frame.pack(fill="x", padx=10, pady=(4, 4))
+        _ = details_frame.columnconfigure(0, weight=1)
+
+        self.detail_title_var = tk.StringVar(value=t.model_dialog.details_none)
+        ttk.Label(details_frame, textvariable=self.detail_title_var, font=("-size", 10, "-weight", "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        self.detail_device_var = tk.StringVar(value="")
+        self.detail_device_lbl = ttk.Label(details_frame, textvariable=self.detail_device_var)
+        self.detail_device_lbl.grid(row=0, column=1, sticky="e", padx=(10, 0))
+
+        self.detail_stems_var = tk.StringVar(value="")
+        ttk.Label(details_frame, textvariable=self.detail_stems_var, wraplength=580).grid(
+            row=1, column=0, sticky="w", pady=(2, 0)
+        )
+        self.detail_presets_var = tk.StringVar(value="")
+        ttk.Label(details_frame, textvariable=self.detail_presets_var, foreground=COLOR_TEXT_MUTED).grid(
+            row=1, column=1, sticky="e", padx=(10, 0), pady=(2, 0)
+        )
+
+        self.detail_storage_var = tk.StringVar(value="")
+        self.detail_storage_lbl = ttk.Label(details_frame, textvariable=self.detail_storage_var)
+        self.detail_storage_lbl.grid(row=2, column=0, sticky="w", pady=(2, 0))
+        self.detail_backend_var = tk.StringVar(value="")
+        self.detail_backend_lbl = ttk.Label(details_frame, textvariable=self.detail_backend_var)
+        self.detail_backend_lbl.grid(row=2, column=1, sticky="e", padx=(10, 0), pady=(2, 0))
+
+        dl_row = ttk.Frame(details_frame)
+        dl_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        _ = dl_row.columnconfigure(0, weight=1)
+        self.download_pb = ttk.Progressbar(dl_row, mode="determinate", maximum=100, value=0)
+        self.download_pb.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.download_status_var = tk.StringVar(value="")
+        ttk.Label(dl_row, textvariable=self.download_status_var, width=42, anchor="e").grid(row=0, column=1, sticky="e")
+
+        # Bottom Action Buttons
         btn_frame = ttk.Frame(self)
-        btn_frame.pack(fill="x", padx=10, pady=10)
+        btn_frame.pack(fill="x", padx=10, pady=8)
 
         ttk.Button(
             btn_frame,
@@ -265,7 +358,34 @@ class ModelSelectorDialog(tk.Toplevel):
             command=self._on_remove_local,
             state="disabled",
         )
-        self.btn_remove.pack(side="left")
+        self.btn_remove.pack(side="left", padx=(0, 10))
+
+        self.btn_download: ttk.Button = ttk.Button(
+            btn_frame,
+            text=t.model_dialog.btn_download,
+            style="Compact.TButton",
+            command=self._on_download,
+            state="disabled",
+        )
+        self.btn_download.pack(side="left", padx=(0, 6))
+
+        self.btn_cancel_download: ttk.Button = ttk.Button(
+            btn_frame,
+            text=t.model_dialog.btn_cancel_download,
+            style="Compact.TButton",
+            command=self._on_cancel_download,
+            state="disabled",
+        )
+        self.btn_cancel_download.pack(side="left", padx=(0, 6))
+
+        self.btn_delete_cache: ttk.Button = ttk.Button(
+            btn_frame,
+            text=t.model_dialog.btn_delete_cache,
+            style="Compact.TButton",
+            command=self._on_delete_cache,
+            state="disabled",
+        )
+        self.btn_delete_cache.pack(side="left")
 
         ttk.Button(
             btn_frame,
@@ -280,8 +400,49 @@ class ModelSelectorDialog(tk.Toplevel):
             style="Action.TButton",
         ).pack(side="right")
 
+        self._refresh_cache_summary()
         self._populate()
+        _ = self.after(40, self._poll_hub_events)
         self.deiconify()
+
+    def _poll_hub_events(self) -> None:
+        if self._closing or not self.winfo_exists():
+            return
+        while True:
+            try:
+                kind, data = self._hub_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                model_name, pct, detail = data
+                self._apply_download_progress(model_name, pct, detail)
+            elif kind == "done":
+                mid, model_name, cancelled, err_msg = data
+                self._on_download_finished(mid, model_name, cancelled=cancelled, err_msg=err_msg)
+        if not self._closing and self.winfo_exists():
+            _ = self.after(40, self._poll_hub_events)
+
+    def destroy(self) -> None:
+        self._closing = True
+        if self._download_cancel_event is not None:
+            self._download_cancel_event.set()
+        super().destroy()
+
+    def _refresh_cache_summary(self) -> None:
+        t = get_translations()
+        total_bytes = self.model_manager.get_managed_cache_bytes()
+        size_text = "0 MB" if total_bytes <= 0 else _format_size(total_bytes)
+        self.cache_lbl_var.set(t.model_dialog.cache_summary_fmt.format(size=size_text))
+
+    def _format_installed_label(self, m: ModelMetadata) -> str:
+        t = get_translations()
+        if not m.installed:
+            return t.model_dialog.installed_no
+        if m.source == ModelSource.LOCAL.value:
+            return t.model_dialog.installed_local
+        if m.storage_location == "legacy":
+            return t.model_dialog.installed_legacy
+        return t.model_dialog.installed_yes
 
     def _build_category_values(self) -> list[str]:
         all_label = get_translations().model_dialog.category_all
@@ -292,6 +453,8 @@ class ModelSelectorDialog(tk.Toplevel):
         self._populate()
 
     def _matches_filter(self, m: ModelMetadata, query: str, category: str) -> bool:
+        if self.only_installed_var.get() and not m.installed:
+            return False
         all_label = get_translations().model_dialog.category_all
         if category not in ("All", all_label) and m.category != category:
             return False
@@ -301,7 +464,6 @@ class ModelSelectorDialog(tk.Toplevel):
         return query in hay
 
     def _populate(self) -> None:
-        t = get_translations()
         for existing in self.tree.get_children():
             self.tree.delete(existing)
 
@@ -316,7 +478,7 @@ class ModelSelectorDialog(tk.Toplevel):
         for m in all_models:
             if not self._matches_filter(m, query, cat_filter):
                 continue
-            installed_str = t.model_dialog.installed_yes if m.installed else t.model_dialog.installed_no
+            installed_str = self._format_installed_label(m)
             stems_str = ", ".join(m.stems[:4]) + ("..." if len(m.stems) > 4 else "")
             iid = self.tree.insert(
                 "",
@@ -327,28 +489,243 @@ class ModelSelectorDialog(tk.Toplevel):
             if m.id in (target_id, resolved_target):
                 _ = self.tree.selection_set(iid)
                 _ = self.tree.see(iid)
-        self._update_remove_button()
+        self._update_hub_panel()
 
     def refresh_statuses(self) -> None:
         """Updates the Installed column of visible rows after background SHA-256 verification."""
         if not self.winfo_exists():
             return
-        t = get_translations()
         for iid in self.tree.get_children():
             m = self.model_manager.get_model(iid)
             if m is None:
                 continue
-            installed_str = t.model_dialog.installed_yes if m.installed else t.model_dialog.installed_no
-            _ = self.tree.set(iid, "Installed", installed_str)
+            _ = self.tree.set(iid, "Installed", self._format_installed_label(m))
+        self._refresh_cache_summary()
+        self._update_hub_panel()
 
-    def _update_remove_button(self) -> None:
+    def _update_hub_panel(self) -> None:
+        t = get_translations()
+        mt = t.model_dialog
+        is_downloading = self._downloading_model_id is not None
+
         selected = self.tree.selection()
+        info: ModelHubInfo | None = None
         if selected:
-            m = self.model_manager.get_model(selected[0])
-            if m is not None and m.source == "local":
-                _ = self.btn_remove.config(state="normal")
-                return
-        _ = self.btn_remove.config(state="disabled")
+            info = self.model_manager.get_model_hub_info(
+                selected[0],
+                cuda_available=self._cuda_available,
+                vram_gb=self._vram_gb,
+            )
+
+        if info is None:
+            self.detail_title_var.set(mt.details_none)
+            self.detail_device_var.set("")
+            self.detail_stems_var.set("")
+            self.detail_presets_var.set("")
+            self.detail_storage_var.set("")
+            self.detail_backend_var.set("")
+            _ = self.btn_remove.config(state="disabled")
+            _ = self.btn_download.config(state="disabled")
+            _ = self.btn_cancel_download.config(state="normal" if is_downloading else "disabled")
+            _ = self.btn_delete_cache.config(state="disabled")
+            return
+
+        spec = info.spec
+        meta = info.metadata
+        self.detail_title_var.set(f"{spec.name}  [{spec.architecture} / {spec.source.value}]")
+
+        stems_parts = list(spec.stems)
+        stems_parts.extend(f"{d.name} (derived)" for d in spec.derived_outputs)
+        self.detail_stems_var.set(mt.detail_stems_fmt.format(stems=", ".join(stems_parts)))
+        presets_str = ", ".join(p.label for p in spec.presets) if spec.presets else "-"
+        self.detail_presets_var.set(mt.detail_presets_fmt.format(presets=presets_str))
+
+        if info.backend_state == BackendState.AVAILABLE:
+            self.detail_backend_var.set(mt.detail_backend_ok.format(backend=spec.backend_id))
+            _ = self.detail_backend_lbl.config(foreground=COLOR_STATUS_SUCCESS)
+        else:
+            self.detail_backend_var.set(mt.detail_backend_missing.format(backend=spec.backend_id))
+            _ = self.detail_backend_lbl.config(foreground=COLOR_STATUS_DANGER)
+
+        if info.device_compatibility == DeviceCompatibility.COMPATIBLE:
+            self.detail_device_var.set(mt.detail_device_cuda)
+            _ = self.detail_device_lbl.config(foreground=COLOR_STATUS_SUCCESS)
+        elif info.device_compatibility == DeviceCompatibility.CPU_ONLY:
+            self.detail_device_var.set(mt.detail_device_cpu_only)
+            _ = self.detail_device_lbl.config(foreground=COLOR_TEXT_MUTED)
+        elif info.device_compatibility == DeviceCompatibility.INSUFFICIENT_VRAM_WARNING:
+            self.detail_device_var.set(mt.detail_device_vram_warn.format(detail=info.device_detail or ""))
+            _ = self.detail_device_lbl.config(foreground=COLOR_STATUS_WARNING)
+        else:
+            self.detail_device_var.set(mt.detail_device_incompat.format(detail=info.device_detail or ""))
+            _ = self.detail_device_lbl.config(foreground=COLOR_STATUS_DANGER)
+
+        if info.weights_state == WeightsState.CORRUPTED:
+            self.detail_storage_var.set(mt.detail_storage_corrupted)
+            _ = self.detail_storage_lbl.config(foreground=COLOR_STATUS_DANGER)
+        elif info.weights_state == WeightsState.PARTIAL:
+            self.detail_storage_var.set(mt.detail_storage_partial)
+            _ = self.detail_storage_lbl.config(foreground=COLOR_STATUS_WARNING)
+        elif info.storage_location == "managed":
+            self.detail_storage_var.set(mt.detail_storage_managed.format(size=_format_size(info.managed_bytes)))
+            _ = self.detail_storage_lbl.config(foreground=COLOR_STATUS_SUCCESS)
+        elif info.storage_location == "legacy":
+            self.detail_storage_var.set(mt.detail_storage_legacy)
+            _ = self.detail_storage_lbl.config(foreground=COLOR_STATUS_SUCCESS)
+        elif info.storage_location == "local_copy":
+            self.detail_storage_var.set(mt.detail_storage_local_copy.format(size=_format_size(info.managed_bytes)))
+            _ = self.detail_storage_lbl.config(foreground=COLOR_STATUS_SUCCESS)
+        elif info.storage_location == "local_ref":
+            self.detail_storage_var.set(mt.detail_storage_local_ref)
+            _ = self.detail_storage_lbl.config(foreground=COLOR_STATUS_SUCCESS)
+        else:
+            self.detail_storage_var.set(mt.detail_storage_missing)
+            _ = self.detail_storage_lbl.config(foreground=COLOR_TEXT_MUTED)
+
+        is_local = meta.source == ModelSource.LOCAL.value
+        _ = self.btn_remove.config(state="normal" if (is_local and not is_downloading) else "disabled")
+        has_urls = any(bool(a.urls) for a in spec.artifacts if a.required)
+        can_download = (
+            not is_downloading
+            and not is_local
+            and has_urls
+            and info.weights_state != WeightsState.PRESENT
+        )
+        can_delete_cache = not is_downloading and not is_local and info.managed_bytes > 0
+        _ = self.btn_download.config(state="normal" if can_download else "disabled")
+        _ = self.btn_cancel_download.config(state="normal" if is_downloading else "disabled")
+        _ = self.btn_delete_cache.config(state="normal" if can_delete_cache else "disabled")
+
+    def _on_open_cache(self) -> None:
+        cache_dir = self.model_manager.get_managed_cache_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            _ = os.startfile(cache_dir)  # type: ignore[attr-defined]
+
+    def _on_download(self) -> None:
+        if self._downloading_model_id is not None:
+            return
+        selected = self.tree.selection()
+        if not selected:
+            return
+        mid = selected[0]
+        meta = self.model_manager.get_model(mid)
+        if meta is None or meta.source == ModelSource.LOCAL.value:
+            return
+
+        cancel_event = threading.Event()
+        self._download_cancel_event = cancel_event
+        self._downloading_model_id = mid
+        _ = self.download_pb.configure(value=0)
+        mt = get_translations().model_dialog
+        self.download_status_var.set(mt.status_downloading_fmt.format(name=meta.name, detail="0%"))
+        self._update_hub_panel()
+
+        model_name = meta.name
+
+        def _on_progress(_stage: str, pct: float, detail: str) -> None:
+            if not self._closing:
+                self._hub_events.put(("progress", (model_name, pct, detail)))
+
+        def _worker() -> None:
+            err_msg: str | None = None
+            cancelled = False
+            try:
+                _ = self.model_manager.download_model(
+                    mid,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                )
+            except ArtifactError as exc:
+                if exc.code == "DOWNLOAD_CANCELLED":
+                    cancelled = True
+                else:
+                    err_msg = f"[{exc.code}] {exc.message}"
+            except Exception as exc:
+                err_msg = str(exc)
+
+            if not self._closing:
+                self._hub_events.put(("done", (mid, model_name, cancelled, err_msg)))
+
+        self._download_thread = threading.Thread(target=_worker, daemon=True)
+        self._download_thread.start()
+
+    def _apply_download_progress(self, name: str, pct: float, detail: str) -> None:
+        if self._closing or not self.winfo_exists():
+            return
+        mt = get_translations().model_dialog
+        _ = self.download_pb.configure(value=max(0, min(100, int(pct * 100))))
+        self.download_status_var.set(mt.status_downloading_fmt.format(name=name, detail=detail))
+
+    def _on_download_finished(
+        self,
+        model_id: str,
+        name: str,
+        *,
+        cancelled: bool,
+        err_msg: str | None,
+    ) -> None:
+        if self._closing or not self.winfo_exists():
+            return
+        mt = get_translations().model_dialog
+        self._downloading_model_id = None
+        self._download_cancel_event = None
+        self._download_thread = None
+
+        if cancelled:
+            _ = self.download_pb.configure(value=0)
+            self.download_status_var.set(mt.status_download_cancelled)
+        elif err_msg is not None:
+            _ = self.download_pb.configure(value=0)
+            self.download_status_var.set("")
+            _ = messagebox.showerror(mt.download_err_title, err_msg, parent=self)
+        else:
+            _ = self.download_pb.configure(value=100)
+            self.download_status_var.set(mt.status_download_done_fmt.format(name=name))
+            if self.tree.exists(model_id):
+                m = self.model_manager.get_model(model_id)
+                if m is not None:
+                    _ = self.tree.set(model_id, "Installed", self._format_installed_label(m))
+
+        self._refresh_cache_summary()
+        self._update_hub_panel()
+        if self._on_models_changed is not None:
+            self._on_models_changed()
+
+    def _on_cancel_download(self) -> None:
+        if self._download_cancel_event is not None:
+            self._download_cancel_event.set()
+
+    def _on_delete_cache(self) -> None:
+        selected = self.tree.selection()
+        if not selected or self._downloading_model_id is not None:
+            return
+        mid = selected[0]
+        info = self.model_manager.get_model_hub_info(mid)
+        if info is None or info.managed_bytes <= 0 or info.spec.source == ModelSource.LOCAL:
+            return
+        mt = get_translations().model_dialog
+        size_str = _format_size(info.managed_bytes)
+        if not messagebox.askyesno(
+            mt.confirm_delete_title,
+            mt.confirm_delete_body.format(name=info.spec.name, size=size_str),
+            parent=self,
+        ):
+            return
+        try:
+            freed = self.model_manager.delete_model_cache(mid)
+        except Exception as exc:
+            _ = messagebox.showerror(mt.delete_err_title, str(exc), parent=self)
+            return
+
+        _ = self.download_pb.configure(value=0)
+        self.download_status_var.set(mt.status_deleted_fmt.format(name=info.spec.name, size=_format_size(freed)))
+        if self.only_installed_var.get() and not info.metadata.installed:
+            self._populate()
+        else:
+            self.refresh_statuses()
+        if self._on_models_changed is not None:
+            self._on_models_changed()
 
     def _on_import_local(self) -> None:
         t = get_translations()

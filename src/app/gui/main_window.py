@@ -750,7 +750,14 @@ class MainWindow(tk.Tk):
 
     def _change_model(self) -> None:
         self._schedule_installed_status_refresh()
-        dlg = ModelSelectorDialog(self, self.model_manager, self.settings.selected_model)
+        dlg = ModelSelectorDialog(
+            self,
+            self.model_manager,
+            self.settings.selected_model,
+            cuda_available=self.hardware.cuda_available,
+            vram_gb=self.hardware.vram_gb,
+            on_models_changed=self._update_model_card,
+        )
         self._open_selector_dlg = dlg
         try:
             self.wait_window(dlg)

@@ -6,11 +6,12 @@ from typing import final
 
 from app.core.logging import get_logger
 from app.core.paths import get_python_exe, get_src_dir
-from app.inference.artifacts import ArtifactStore
+from app.inference.adapters.base import ProgressCallback, ResolvedArtifacts
+from app.inference.artifacts import ArtifactError, ArtifactStore, StorageLocation
 from app.inference.contracts import ReadyEventPayload
 from app.models.catalog import load_builtin_catalog
 from app.models.catalog.pymss_catalog import load_pymss_catalog
-from app.models.contracts import BackendState, ModelSource, ModelSpec, WeightsState
+from app.models.contracts import BackendState, DeviceCompatibility, ModelSource, ModelSpec, WeightsState
 from app.models.local_store import LocalModelStore, LocalStoragePolicy
 
 logger = get_logger(__name__)
@@ -30,6 +31,43 @@ class ModelMetadata:
     backend_id: str = ""
     size_bytes: int = 0
     source: str = ModelSource.BUILTIN.value
+    storage_location: StorageLocation = "none"
+    managed_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ModelHubInfo:
+    spec: ModelSpec
+    metadata: ModelMetadata
+    weights_state: WeightsState
+    storage_location: StorageLocation
+    managed_bytes: int
+    legacy_path: Path | None
+    backend_state: BackendState
+    backend_detail: str | None
+    device_compatibility: DeviceCompatibility
+    device_detail: str | None
+
+
+def compute_device_compatibility(
+    spec: ModelSpec,
+    *,
+    cuda_available: bool,
+    vram_gb: float,
+) -> tuple[DeviceCompatibility, str | None]:
+    ds = spec.device_support
+    if not ds.supports_cuda and not ds.supports_cpu:
+        return DeviceCompatibility.INCOMPATIBLE, "No supported compute device declared"
+    if not cuda_available:
+        if ds.supports_cpu:
+            return DeviceCompatibility.CPU_ONLY, None
+        return DeviceCompatibility.INCOMPATIBLE, "CUDA GPU required"
+    if ds.supports_cuda:
+        min_vram = ds.measured_min_vram_gb
+        if min_vram is not None and vram_gb > 0.0 and vram_gb < min_vram:
+            return DeviceCompatibility.INSUFFICIENT_VRAM_WARNING, f"{vram_gb:.1f} / {min_vram:.1f} GB VRAM"
+        return DeviceCompatibility.COMPATIBLE, None
+    return DeviceCompatibility.CPU_ONLY, None
 
 
 def _category_for_builtin(spec: ModelSpec) -> str:
@@ -225,21 +263,117 @@ class ModelManager:
         with self._lock:
             entries = [(mid, self.specs.get(mid)) for mid in self.models]
 
-        computed: dict[str, bool] = {}
+        computed: dict[str, tuple[bool, StorageLocation, int]] = {}
         for model_id, spec in entries:
             if spec is not None:
+                detail = self._artifact_store.inspect_storage_detail(spec, verify_sha256=verify_sha256)
                 computed[model_id] = (
-                    self._artifact_store.inspect_weights_state(spec, verify_sha256=verify_sha256)
-                    == WeightsState.PRESENT
+                    detail.weights_state == WeightsState.PRESENT,
+                    detail.location,
+                    detail.managed_bytes,
                 )
             else:
-                computed[model_id] = False
+                computed[model_id] = (False, "none", 0)
 
         with self._lock:
-            for model_id, is_inst in computed.items():
+            for model_id, (is_inst, loc, m_bytes) in computed.items():
                 meta = self.models.get(model_id)
                 if meta is not None:
                     meta.installed = is_inst
+                    meta.storage_location = loc
+                    meta.managed_bytes = m_bytes
+
+    def download_model(
+        self,
+        model_id: str,
+        *,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> ResolvedArtifacts:
+        """Downloads and SHA-256/size-verifies a catalog model into managed artifact_store."""
+        spec = self.get_model_spec(model_id)
+        if spec is None:
+            raise ArtifactError("UNKNOWN_MODEL", f"Unknown model id: {model_id!r}", recoverable=False)
+        if spec.source == ModelSource.LOCAL:
+            raise ArtifactError("INVALID_DOWNLOAD_TARGET", "Local models cannot be downloaded from catalog", recoverable=False)
+
+        try:
+            resolved = self._artifact_store.resolve(
+                spec,
+                offline_mode=False,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+        finally:
+            detail = self._artifact_store.inspect_storage_detail(spec, verify_sha256=True)
+            with self._lock:
+                meta = self.models.get(spec.id)
+                if meta is not None:
+                    meta.installed = detail.weights_state == WeightsState.PRESENT
+                    meta.storage_location = detail.location
+                    meta.managed_bytes = detail.managed_bytes
+        return resolved
+
+    def delete_model_cache(self, model_id: str) -> int:
+        """Deletes managed artifact_store files for a catalog model and refreshes its metadata."""
+        spec = self.get_model_spec(model_id)
+        if spec is None:
+            return 0
+        freed = self._artifact_store.delete_managed_artifacts(spec)
+        detail = self._artifact_store.inspect_storage_detail(spec, verify_sha256=True)
+        with self._lock:
+            meta = self.models.get(spec.id)
+            if meta is not None:
+                meta.installed = detail.weights_state == WeightsState.PRESENT
+                meta.storage_location = detail.location
+                meta.managed_bytes = detail.managed_bytes
+        return freed
+
+    def get_managed_cache_bytes(self) -> int:
+        return self._artifact_store.managed_cache_bytes()
+
+    def get_managed_cache_dir(self) -> Path:
+        return self._artifact_store.managed_root
+
+    def get_model_hub_info(
+        self,
+        model_id: str,
+        *,
+        cuda_available: bool = False,
+        vram_gb: float = 0.0,
+        verify_sha256: bool = False,
+    ) -> ModelHubInfo | None:
+        with self._lock:
+            resolved = self._legacy_id_map.get(model_id, model_id)
+            spec = self.specs.get(resolved)
+            meta = self.models.get(resolved)
+        if spec is None or meta is None:
+            return None
+
+        detail = self._artifact_store.inspect_storage_detail(spec, verify_sha256=verify_sha256)
+        weights_state = detail.weights_state
+        storage_loc = detail.location
+        if not verify_sha256 and storage_loc == "none" and meta.installed and meta.storage_location == "legacy":
+            weights_state = WeightsState.PRESENT
+            storage_loc = "legacy"
+        backend_state, backend_detail = self.get_backend_state(spec.backend_id)
+        dev_compat, dev_detail = compute_device_compatibility(
+            spec,
+            cuda_available=cuda_available,
+            vram_gb=vram_gb,
+        )
+        return ModelHubInfo(
+            spec=spec,
+            metadata=meta,
+            weights_state=weights_state,
+            storage_location=storage_loc,
+            managed_bytes=detail.managed_bytes,
+            legacy_path=detail.legacy_path,
+            backend_state=backend_state,
+            backend_detail=backend_detail,
+            device_compatibility=dev_compat,
+            device_detail=dev_detail,
+        )
 
     def get_all_models(self) -> list[ModelMetadata]:
         with self._lock:

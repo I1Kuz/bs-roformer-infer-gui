@@ -120,6 +120,9 @@ class ModelDialogTranslations:
     title: str
     search_label: str
     category_all: str
+    only_installed: str
+    cache_summary_fmt: str
+    btn_open_cache: str
     col_installed: str
     col_name: str
     col_arch: str
@@ -127,7 +130,37 @@ class ModelDialogTranslations:
     col_stems: str
     col_size: str
     installed_yes: str
+    installed_legacy: str
+    installed_local: str
     installed_no: str
+    details_title: str
+    details_none: str
+    detail_stems_fmt: str
+    detail_presets_fmt: str
+    detail_backend_ok: str
+    detail_backend_missing: str
+    detail_device_cuda: str
+    detail_device_cpu_only: str
+    detail_device_vram_warn: str
+    detail_device_incompat: str
+    detail_storage_managed: str
+    detail_storage_legacy: str
+    detail_storage_local_copy: str
+    detail_storage_local_ref: str
+    detail_storage_partial: str
+    detail_storage_corrupted: str
+    detail_storage_missing: str
+    status_downloading_fmt: str
+    status_download_done_fmt: str
+    status_download_cancelled: str
+    status_deleted_fmt: str
+    download_err_title: str
+    delete_err_title: str
+    btn_download: str
+    btn_cancel_download: str
+    btn_delete_cache: str
+    confirm_delete_title: str
+    confirm_delete_body: str
     btn_import_local: str
     btn_remove_local: str
     confirm_remove_title: str
@@ -381,9 +414,12 @@ _EN_TRANSLATIONS = AppTranslations(
         failed="Failed",
     ),
     model_dialog=ModelDialogTranslations(
-        title="Select Model",
+        title="Model Hub",
         search_label="Search:",
         category_all="All",
+        only_installed="Installed only",
+        cache_summary_fmt="App Cache: {size}",
+        btn_open_cache="Open Cache",
         col_installed="Installed",
         col_name="Name",
         col_arch="Arch",
@@ -391,7 +427,37 @@ _EN_TRANSLATIONS = AppTranslations(
         col_stems="Stems",
         col_size="Size",
         installed_yes="Yes",
+        installed_legacy="Yes (Legacy)",
+        installed_local="Yes (Local)",
         installed_no="No (auto-download)",
+        details_title="Model Details",
+        details_none="Select a model to inspect stems, compatibility, and storage.",
+        detail_stems_fmt="Stems: {stems}",
+        detail_presets_fmt="Presets: {presets}",
+        detail_backend_ok="Runtime ({backend}): Ready",
+        detail_backend_missing="Runtime ({backend}): Unavailable",
+        detail_device_cuda="GPU: CUDA Ready",
+        detail_device_cpu_only="Device: CPU Only",
+        detail_device_vram_warn="GPU: Low VRAM ({detail})",
+        detail_device_incompat="Device: Incompatible ({detail})",
+        detail_storage_managed="Storage: App Cache ({size})",
+        detail_storage_legacy="Storage: Shared Legacy Cache (read-only)",
+        detail_storage_local_copy="Storage: Local Store Copy ({size})",
+        detail_storage_local_ref="Storage: External Local Reference",
+        detail_storage_partial="Storage: Incomplete / Partial",
+        detail_storage_corrupted="Storage: Checksum Mismatch (Re-download recommended)",
+        detail_storage_missing="Storage: Not downloaded (auto-downloads when online)",
+        status_downloading_fmt="Downloading {name}: {detail}",
+        status_download_done_fmt="Downloaded and verified {name}.",
+        status_download_cancelled="Download cancelled.",
+        status_deleted_fmt="Deleted cached weights for {name} ({size} freed).",
+        download_err_title="Download Failed",
+        delete_err_title="Delete Failed",
+        btn_download="Download",
+        btn_cancel_download="Cancel Download",
+        btn_delete_cache="Delete Weights",
+        confirm_delete_title="Delete Cached Weights",
+        confirm_delete_body="Delete cached weights for '{name}' ({size}) to free disk space?",
         btn_import_local="Import Local Model...",
         btn_remove_local="Remove Local",
         confirm_remove_title="Remove Local Model",
@@ -626,9 +692,12 @@ _UK_TRANSLATIONS = AppTranslations(
         failed="Помилка",
     ),
     model_dialog=ModelDialogTranslations(
-        title="Вибір моделі",
+        title="Model Hub — Каталог моделей",
         search_label="Пошук:",
         category_all="Усі",
+        only_installed="Лише встановлені",
+        cache_summary_fmt="Кеш моделей: {size}",
+        btn_open_cache="Відкрити кеш",
         col_installed="Встановлено",
         col_name="Назва",
         col_arch="Архітектура",
@@ -636,7 +705,37 @@ _UK_TRANSLATIONS = AppTranslations(
         col_stems="Доріжки",
         col_size="Розмір",
         installed_yes="Так",
+        installed_legacy="Так (Legacy)",
+        installed_local="Так (Локальна)",
         installed_no="Ні (автозавантаження)",
+        details_title="Деталі моделі",
+        details_none="Оберіть модель, щоб переглянути доріжки, сумісність та стан файлів.",
+        detail_stems_fmt="Доріжки: {stems}",
+        detail_presets_fmt="Пресети: {presets}",
+        detail_backend_ok="Рушій ({backend}): Готовий",
+        detail_backend_missing="Рушій ({backend}): Недоступний",
+        detail_device_cuda="GPU: CUDA готова",
+        detail_device_cpu_only="Пристрій: Лише CPU",
+        detail_device_vram_warn="GPU: Мало VRAM ({detail})",
+        detail_device_incompat="Пристрій: Несумісний ({detail})",
+        detail_storage_managed="Сховище: Кеш програми ({size})",
+        detail_storage_legacy="Сховище: Спільний legacy-кеш (лише читання)",
+        detail_storage_local_copy="Сховище: Локальна копія ({size})",
+        detail_storage_local_ref="Сховище: Зовнішнє локальне посилання",
+        detail_storage_partial="Сховище: Неповне завантаження",
+        detail_storage_corrupted="Сховище: Помилка контрольної суми (рекомендовано перезавантажити)",
+        detail_storage_missing="Сховище: Не завантажено (автозавантаження онлайн)",
+        status_downloading_fmt="Завантаження {name}: {detail}",
+        status_download_done_fmt="Завантажено та перевірено: {name}.",
+        status_download_cancelled="Завантаження скасовано.",
+        status_deleted_fmt="Видалено кеш {name} (звільнено {size}).",
+        download_err_title="Помилка завантаження",
+        delete_err_title="Помилка видалення",
+        btn_download="Завантажити",
+        btn_cancel_download="Скасувати завантаження",
+        btn_delete_cache="Видалити ваги",
+        confirm_delete_title="Видалити кеш моделі",
+        confirm_delete_body="Видалити завантажені ваги моделі '{name}' ({size}) зі сховища?",
         btn_import_local="Імпорт локальної моделі...",
         btn_remove_local="Видалити локальну",
         confirm_remove_title="Видалити локальну модель",

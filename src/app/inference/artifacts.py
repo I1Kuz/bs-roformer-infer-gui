@@ -6,11 +6,14 @@ import json
 import os
 import re
 import shutil
+import threading
 import urllib.parse
-from collections.abc import Callable, Sequence
+import urllib.request
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast, final
+from typing import Any, Literal, cast, final
 
 from app.core.logging import get_logger
 from app.core.paths import get_models_dir
@@ -31,6 +34,16 @@ logger = get_logger(__name__)
 _HASH_CHUNK_BYTES = 1024 * 1024
 
 DownloaderFn = Callable[[Sequence[str], Path, ProgressCallback | None], None]
+
+StorageLocation = Literal["managed", "legacy", "local_copy", "local_ref", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelStorageDetail:
+    weights_state: WeightsState
+    location: StorageLocation
+    managed_bytes: int
+    legacy_path: Path | None = None
 
 
 class ArtifactError(RuntimeError):
@@ -88,40 +101,88 @@ def verify_artifact_file(
     return True
 
 
+def _write_stream_to_part(
+    chunks: Iterable[bytes],
+    total: int,
+    dest_part: Path,
+    progress_cb: ProgressCallback | None,
+    cancel_event: threading.Event | None,
+) -> None:
+    downloaded = 0
+    last_reported = -1
+    with dest_part.open("wb") as out_f:
+        for chunk in chunks:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
+            if not chunk:
+                continue
+            _ = out_f.write(chunk)
+            downloaded += len(chunk)
+            if progress_cb is not None and (downloaded - last_reported >= 262144 or (total > 0 and downloaded >= total)):
+                last_reported = downloaded
+                if total > 0:
+                    pct = max(0.0, min(1.0, downloaded / total))
+                    mb_done = downloaded / (1024 * 1024)
+                    mb_total = total / (1024 * 1024)
+                    progress_cb("downloading", pct, f"{int(pct * 100)}% ({mb_done:.1f} / {mb_total:.1f} MB)")
+                else:
+                    mb_done = downloaded / (1024 * 1024)
+                    progress_cb("downloading", 0.0, f"{mb_done:.1f} MB")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
+        out_f.flush()
+        os.fsync(out_f.fileno())
+
+
+def _urllib_chunk_iter(resp: Any, chunk_size: int = 65536) -> Iterable[bytes]:
+    while True:
+        chunk = resp.read(chunk_size)
+        if not chunk:
+            break
+        yield bytes(chunk)
+
+
 def _default_http_downloader(
     urls: Sequence[str],
     dest_part: Path,
     progress_cb: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
-    import requests
-
     if not urls:
         raise ArtifactError("ARTIFACT_DOWNLOAD_FAILED", "No download URLs provided", recoverable=True)
+
+    try:
+        import requests
+    except ModuleNotFoundError:
+        requests = None  # Thin frozen GUI builds omit requests; stdlib urllib handles HTTP cleanly.
 
     last_err: Exception | None = None
     dest_part.parent.mkdir(parents=True, exist_ok=True)
     for url in urls:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https"):
             last_err = ArtifactError("INVALID_DOWNLOAD_URL", f"Unsupported URL scheme: {parsed.scheme!r}", recoverable=False)
             continue
         try:
-            with requests.get(url, stream=True, timeout=60) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("content-length") or 0)
-                downloaded = 0
-                with dest_part.open("wb") as out_f:
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        _ = out_f.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb is not None and total > 0:
-                            pct = max(0.0, min(1.0, downloaded / total))
-                            progress_cb("downloading", pct, f"{int(pct * 100)}%")
-                    out_f.flush()
-                    os.fsync(out_f.fileno())
+            if requests is not None:
+                with requests.get(url, stream=True, timeout=60) as resp:
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("content-length") or 0)
+                    _write_stream_to_part(resp.iter_content(chunk_size=65536), total, dest_part, progress_cb, cancel_event)
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": "BSRoFormerStudio/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as resp:  # scheme restricted to http/https above
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    _write_stream_to_part(_urllib_chunk_iter(resp), total, dest_part, progress_cb, cancel_event)
             return
+        except ArtifactError as exc:
+            with contextlib.suppress(OSError):
+                dest_part.unlink(missing_ok=True)
+            if exc.code == "DOWNLOAD_CANCELLED":
+                raise
+            last_err = exc
         except Exception as exc:
             last_err = exc
             with contextlib.suppress(OSError):
@@ -316,23 +377,37 @@ class ArtifactStore:
                     return found
         return None
 
-    def inspect_weights_state(self, spec: ModelSpec, *, verify_sha256: bool = True) -> WeightsState:
-        """Non-mutating local inspection of artifact readiness (never performs network calls)."""
+    def inspect_storage_detail(self, spec: ModelSpec, *, verify_sha256: bool = False) -> ModelStorageDetail:
+        """Inspects weights readiness, storage location, and managed disk footprint without network I/O."""
         if spec.source == ModelSource.LOCAL:
             for art in spec.artifacts:
                 if not art.required:
                     continue
                 src = self._locate_local_artifact(spec, art)
                 if src is None or not src.is_file():
-                    return WeightsState.MISSING
+                    return ModelStorageDetail(WeightsState.MISSING, "none", 0)
                 if not verify_artifact_file(src, art, require_sha256=True, check_hash=verify_sha256):
-                    return WeightsState.CORRUPTED
-            return WeightsState.PRESENT
+                    return ModelStorageDetail(WeightsState.CORRUPTED, "local_ref", 0)
+            first_src = self._locate_local_artifact(spec, spec.artifacts[0])
+            is_copy = first_src is not None and self._is_managed_local_copy(spec, first_src)
+            total = sum(
+                p.stat().st_size
+                for a in spec.artifacts
+                if a.required
+                for p in (self._locate_local_artifact(spec, a),)
+                if p is not None and p.is_file()
+            ) if is_copy else 0
+            return ModelStorageDetail(
+                WeightsState.PRESENT,
+                "local_copy" if is_copy else "local_ref",
+                total,
+            )
 
         model_dir = self._safe_model_rev_dir(spec)
         ready_marker = model_dir / ".ready.json"
         partial_dir = model_dir / ".partial"
         req_sha = spec.integrity_level == IntegrityLevel.SHA256
+        managed_bytes = self._dir_content_bytes(model_dir)
 
         if ready_marker.is_file():
             all_valid = True
@@ -344,20 +419,86 @@ class ArtifactStore:
                     all_valid = False
                     break
                 if not verify_artifact_file(path, art, require_sha256=req_sha, check_hash=verify_sha256):
-                    return WeightsState.CORRUPTED
+                    return ModelStorageDetail(WeightsState.CORRUPTED, "managed", managed_bytes)
             if all_valid:
-                return WeightsState.PRESENT
+                return ModelStorageDetail(WeightsState.PRESENT, "managed", managed_bytes)
 
         if partial_dir.is_dir():
-            return WeightsState.PARTIAL
+            return ModelStorageDetail(WeightsState.PARTIAL, "managed", managed_bytes)
 
-        if verify_sha256 and self._find_verified_legacy_artifacts(spec) is not None:
-            return WeightsState.PRESENT
+        if verify_sha256:
+            legacy = self._find_verified_legacy_artifacts(spec)
+            if legacy is not None:
+                first_legacy = next(iter(legacy.values()), None)
+                return ModelStorageDetail(WeightsState.PRESENT, "legacy", 0, legacy_path=first_legacy)
 
         for art in spec.artifacts:
             if art.required and self._safe_artifact_path(model_dir, art.filename).is_file():
-                return WeightsState.PARTIAL
-        return WeightsState.MISSING
+                return ModelStorageDetail(WeightsState.PARTIAL, "managed", managed_bytes)
+        return ModelStorageDetail(WeightsState.MISSING, "none", managed_bytes)
+
+    @staticmethod
+    def _dir_content_bytes(directory: Path) -> int:
+        if not directory.is_dir():
+            return 0
+        total = 0
+        with contextlib.suppress(OSError):
+            for entry in directory.rglob("*"):
+                if entry.is_file() and entry.name not in (".download.lock", ".partial.lock", ".ready.json"):
+                    total += entry.stat().st_size
+        return total
+
+    def managed_cache_bytes(self) -> int:
+        """Returns total bytes currently stored inside managed artifact_store."""
+        return self._dir_content_bytes(self.managed_root)
+
+    def delete_managed_artifacts(self, spec: ModelSpec) -> int:
+        """Deletes managed artifact_store cache for spec without touching legacy or local reference files."""
+        if spec.source == ModelSource.LOCAL:
+            raise ArtifactError(
+                "INVALID_DELETE_TARGET",
+                "Use LocalModelStore.remove_model() to remove local models.",
+                recoverable=False,
+            )
+        model_dir = self._safe_model_rev_dir(spec)
+        if not model_dir.is_dir():
+            return 0
+
+        download_lock = model_dir / ".download.lock"
+        freed_bytes = 0
+        with nonblocking_lock(download_lock) as locked:
+            if not locked:
+                raise ArtifactError(
+                    "ARTIFACT_IN_USE",
+                    f"Model {spec.id!r} artifacts are currently in use by an active download or task.",
+                    recoverable=True,
+                )
+            for child in list(model_dir.iterdir()):
+                if child.name == ".download.lock":
+                    continue
+                if child.is_dir():
+                    freed_bytes += self._dir_content_bytes(child)
+                    shutil.rmtree(child, ignore_errors=False)
+                else:
+                    if child.name not in (".partial.lock", ".ready.json"):
+                        with contextlib.suppress(OSError):
+                            freed_bytes += child.stat().st_size
+                    child.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            download_lock.unlink(missing_ok=True)
+        # Prune empty revision/model/backend parent dirs up to managed_root
+        cur = model_dir
+        while cur != self.managed_root and cur.is_relative_to(self.managed_root):
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
+        return freed_bytes
+
+    def inspect_weights_state(self, spec: ModelSpec, *, verify_sha256: bool = True) -> WeightsState:
+        """Non-mutating local inspection of artifact readiness (never performs network calls)."""
+        return self.inspect_storage_detail(spec, verify_sha256=verify_sha256).weights_state
 
     def resolve(
         self,
@@ -365,11 +506,17 @@ class ArtifactStore:
         *,
         offline_mode: bool,
         progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ResolvedArtifacts:
         """Resolves and verifies all required local artifact paths for spec."""
         if spec.source == ModelSource.LOCAL:
             return self._resolve_local_model(spec)
-        return self._resolve_managed_builtin(spec, offline_mode=offline_mode, progress_cb=progress_cb)
+        return self._resolve_managed_builtin(
+            spec,
+            offline_mode=offline_mode,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
 
     @staticmethod
     def _is_managed_local_copy(spec: ModelSpec, src_path: Path) -> bool:
@@ -494,6 +641,7 @@ class ArtifactStore:
         *,
         offline_mode: bool,
         progress_cb: ProgressCallback | None,
+        cancel_event: threading.Event | None = None,
     ) -> ResolvedArtifacts:
         model_dir = self._safe_model_rev_dir(spec)
         ready_marker = model_dir / ".ready.json"
@@ -563,6 +711,8 @@ class ArtifactStore:
             for art in spec.artifacts:
                 if not art.required:
                     continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
                 target_path = self._safe_artifact_path(model_dir, art.filename)
                 if verify_artifact_file(target_path, art, require_sha256=req_sha):
                     resolved_paths[art.filename] = target_path
@@ -572,7 +722,19 @@ class ArtifactStore:
                         target_path.unlink(missing_ok=True)
 
                 part_path = partial_dir / f"{art.filename}.part"
-                self._downloader(art.urls, part_path, progress_cb)
+                try:
+                    if self._downloader is _default_http_downloader:
+                        _default_http_downloader(art.urls, part_path, progress_cb, cancel_event=cancel_event)
+                    else:
+                        self._downloader(art.urls, part_path, progress_cb)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
+                except ArtifactError as exc:
+                    with contextlib.suppress(OSError):
+                        part_path.unlink(missing_ok=True)
+                    if exc.code == "DOWNLOAD_CANCELLED":
+                        shutil.rmtree(partial_dir, ignore_errors=True)
+                    raise
                 if not verify_artifact_file(part_path, art, require_sha256=req_sha):
                     with contextlib.suppress(OSError):
                         part_path.unlink(missing_ok=True)
