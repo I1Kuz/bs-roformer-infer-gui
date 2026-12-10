@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal, cast, final
 
 from app.core.logging import get_logger
-from app.core.paths import get_models_dir
+from app.core.paths import get_models_dir, run_external_python
 from app.inference.adapters.base import ProgressCallback, ResolvedArtifacts
 from app.inference.file_lock import ExclusiveFileLock, nonblocking_lock
 from app.models.contracts import (
@@ -92,6 +92,56 @@ class OrphanCacheEntry:
     path: Path
     size_bytes: int
     label: str
+
+
+_YAML_VERIFY_SCRIPT = (
+    "import json, sys, pathlib\n"
+    "try:\n"
+    "    import yaml\n"
+    "except ModuleNotFoundError:\n"
+    "    print(json.dumps({'ok': True, 'detail': 'no SHA-256 in catalog; size checked (YAML parser unavailable)'}))\n"
+    "    sys.exit(0)\n"
+    "class _L(yaml.SafeLoader): pass\n"
+    "_L.add_constructor('tag:yaml.org,2002:python/tuple', lambda l, n: tuple(l.construct_sequence(n)))\n"
+    "try:\n"
+    "    parsed = yaml.load(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'), Loader=_L)\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'ok': False, 'detail': f'YAML parse error: {exc}'}))\n"
+    "    sys.exit(0)\n"
+    "if not isinstance(parsed, dict):\n"
+    "    print(json.dumps({'ok': False, 'detail': 'config is not a YAML mapping'}))\n"
+    "else:\n"
+    "    print(json.dumps({'ok': True, 'detail': 'no SHA-256 in catalog; YAML parsed'}))\n"
+)
+
+
+def _verify_yaml_mapping(path: Path, *, python_exe: Path | None = None) -> tuple[bool, str]:
+    """Parses a YAML config safely; falls back to external runtime or size-only unverified in thin GUI builds."""
+    try:
+        import yaml
+
+        class _Loader(yaml.SafeLoader):
+            pass
+
+        _Loader.add_constructor(
+            "tag:yaml.org,2002:python/tuple",
+            lambda loader, node: tuple(loader.construct_sequence(cast(Any, node))),
+        )
+        parsed: object = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)  # SafeLoader + tuple
+        if not isinstance(parsed, dict):
+            return False, "config is not a YAML mapping"
+        return True, "no SHA-256 in catalog; YAML parsed"
+    except ModuleNotFoundError:
+        try:
+            proc = run_external_python(["-c", _YAML_VERIFY_SCRIPT, str(path)], python_exe=python_exe)
+            if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+                data = cast(dict[str, object], json.loads(proc.stdout.strip().splitlines()[-1]))
+                return bool(data.get("ok")), str(data.get("detail", "no SHA-256 in catalog; YAML parsed"))
+        except Exception as exc:
+            logger.debug("External YAML verification skipped for %s: %s", path.name, exc)
+        return True, "no SHA-256 in catalog; size checked (YAML parser unavailable in GUI)"
+    except Exception as exc:
+        return False, f"YAML parse error: {exc}"
 
 
 def order_urls_by_mirror(urls: Sequence[str], preference: MirrorPreference) -> tuple[str, ...]:
@@ -771,24 +821,11 @@ class ArtifactStore:
                 continue
             detail = "no SHA-256 in catalog; size checked"
             if art.role == "config" and path.suffix.lower() in (".yaml", ".yml"):
-                try:
-                    import yaml
-
-                    class _Loader(yaml.SafeLoader):
-                        pass
-
-                    _Loader.add_constructor(
-                        "tag:yaml.org,2002:python/tuple",
-                        lambda loader, node: tuple(loader.construct_sequence(cast(Any, node))),
-                    )
-                    parsed: object = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)  # SafeLoader + tuple
-                    if not isinstance(parsed, dict):
-                        checks.append(ArtifactCheck(art.filename, art.role, "corrupted", "config is not a YAML mapping"))
-                        continue
-                    detail = "no SHA-256 in catalog; YAML parsed"
-                except Exception as exc:
-                    checks.append(ArtifactCheck(art.filename, art.role, "corrupted", f"YAML parse error: {exc}"))
+                ok, yaml_detail = _verify_yaml_mapping(path)
+                if not ok:
+                    checks.append(ArtifactCheck(art.filename, art.role, "corrupted", yaml_detail))
                     continue
+                detail = yaml_detail
             checks.append(ArtifactCheck(art.filename, art.role, "unverified", detail))
 
         statuses = {c.status for c in checks}

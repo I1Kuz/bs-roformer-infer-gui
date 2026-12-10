@@ -148,6 +148,44 @@ def test_verify_integrity_ok_and_cancel(tmp_path: Path) -> None:
     assert exc.value.code == "VERIFY_CANCELLED"
 
 
+def test_verify_integrity_thin_gui_without_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thin frozen GUI omits PyYAML: valid configs must never be reported as CORRUPTED."""
+    import sys
+
+    store = ArtifactStore(
+        tmp_path / "store", legacy_cache_dirs=[], downloader=_fake_downloader({"w.ckpt": W_BYTES, "c.yaml": CFG_BYTES})
+    )
+    spec = _dyn_spec()
+    _ = store.resolve(spec, offline_mode=False)
+
+    real_import = builtins.__import__
+
+    def _no_yaml(name: str, *a: Any, **kw: Any) -> Any:
+        if name == "yaml" or name.startswith("yaml."):
+            raise ModuleNotFoundError("No module named 'yaml'")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _no_yaml)
+
+    # 1) No external runtime available: size checked -> UNVERIFIABLE, never CORRUPTED.
+    monkeypatch.setattr("app.inference.artifacts.run_external_python", lambda *_a, **_kw: None)
+    no_rt = store.verify_integrity(spec)
+    assert no_rt.status == IntegrityStatus.UNVERIFIABLE
+    assert {c.filename: c.status for c in no_rt.checks} == {"w.ckpt": "ok", "c.yaml": "unverified"}
+
+    # 2) External runtime available: delegates YAML check to runtime subprocess and detects bad YAML.
+    monkeypatch.undo()
+    monkeypatch.setattr(builtins, "__import__", _no_yaml)
+    monkeypatch.setattr("app.core.paths.get_python_exe", lambda: Path(sys.executable))
+    with_rt = store.verify_integrity(spec)
+    assert with_rt.status == IntegrityStatus.UNVERIFIABLE
+    assert any(c.filename == "c.yaml" and "YAML parsed" in c.detail for c in with_rt.checks)
+
+    cfg = store._safe_model_rev_dir(spec) / "c.yaml"  # pyright: ignore[reportPrivateUsage]
+    _ = cfg.write_text("- not-a-mapping\n", encoding="utf-8")
+    assert store.verify_integrity(spec).status == IntegrityStatus.CORRUPTED
+
+
 # --- resumable download + mirrors -----------------------------------------------------------------------
 
 

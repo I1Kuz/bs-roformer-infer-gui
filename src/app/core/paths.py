@@ -1,5 +1,7 @@
 import os
+import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from app.core.constants import APP_DATA_DIRNAME
@@ -91,6 +93,47 @@ def get_python_exe() -> Path:
         return installed_runtime
 
     return Path(sys.executable)
+
+
+def is_usable_external_python(python_exe: Path) -> bool:
+    """True when python_exe exists on disk and will not recursively re-spawn a frozen GUI .exe."""
+    if not python_exe.is_file():
+        return False
+    if getattr(sys, "frozen", False):
+        try:
+            if python_exe.resolve() == Path(sys.executable).resolve():
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def run_external_python(
+    args: Sequence[str],
+    *,
+    python_exe: Path | None = None,
+    timeout_sec: float = 15.0,
+) -> subprocess.CompletedProcess[str] | None:
+    """Runs a short helper command via the external Python runtime; returns None if runtime is unavailable."""
+    py = python_exe if python_exe is not None else get_python_exe()
+    if not is_usable_external_python(py):
+        return None
+    if os.name == "nt":
+        return subprocess.run(
+            [str(py), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    return subprocess.run(
+        [str(py), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=False,
+    )
 
 
 def get_resources_dir() -> Path:

@@ -8,10 +8,12 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import threading
 import time
+import wave
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Protocol, final
 
 from app.core.logging import get_logger
+from app.core.paths import run_external_python
 from app.inference.contracts import (
     ArtifactPolicy,
     ConflictPolicy,
@@ -63,8 +66,39 @@ class BenchmarkOutcome:
     error: str | None
 
 
-def audio_duration_sec(path: Path) -> float:
-    import soundfile as sf
+_DURATION_PROBE_SCRIPT = (
+    "import json, sys, soundfile as sf; "
+    "info = sf.info(sys.argv[1]); "
+    "print(json.dumps(float(info.frames) / float(info.samplerate) if info.samplerate > 0 else 0.0))"
+)
+
+
+def _wav_duration_fallback(path: Path) -> float | None:
+    if path.suffix.lower() != ".wav":
+        return None
+    try:
+        with wave.open(str(path), "rb") as wf:
+            rate = wf.getframerate()
+            return float(wf.getnframes()) / float(rate) if rate > 0 else 0.0
+    except Exception:
+        return None
+
+
+def audio_duration_sec(path: Path, *, python_exe: Path | None = None) -> float:
+    """Returns audio file duration in seconds, probing via external runtime or wave fallback in thin GUI builds."""
+    try:
+        import soundfile as sf
+    except ModuleNotFoundError:
+        proc = run_external_python(["-c", _DURATION_PROBE_SCRIPT, str(path)], python_exe=python_exe)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+            return float(json.loads(proc.stdout.strip().splitlines()[-1]))
+        wav_dur = _wav_duration_fallback(path)
+        if wav_dur is not None:
+            return wav_dur
+        if proc is not None:
+            err = proc.stderr.strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"Runtime audio probe failed: {err}") from None
+        raise RuntimeError("soundfile is not available in GUI and external Python runtime was not found") from None
 
     info = sf.info(str(path))
     return float(info.frames) / float(info.samplerate) if info.samplerate > 0 else 0.0

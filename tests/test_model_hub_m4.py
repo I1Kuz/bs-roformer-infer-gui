@@ -20,6 +20,7 @@ from app.inference.contracts import (
     ConflictPolicy,
     DevicePolicy,
     ErrorDetail,
+    ExportedFileInfo,
     InferenceDevice,
     JobPhase,
     JobRequestSnapshot,
@@ -277,3 +278,112 @@ def test_benchmark_runner_uses_temp_dir_and_cleans_up(tmp_path: Path, monkeypatc
     )
     assert outcomes[0].record is not None
     assert created and not created[0].exists()
+
+
+def test_audio_duration_thin_gui_without_soundfile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thin frozen GUI omits soundfile: probes external runtime (e.g. FLOAT WAV) or falls back to stdlib wave."""
+    import builtins
+    import sys
+    import wave
+
+    from app.inference.benchmark_runner import audio_duration_sec
+
+    float_wav = tmp_path / "float.wav"
+    sf.write(float_wav, np.zeros((22050, 2), dtype=np.float32), 44100, subtype="FLOAT")
+
+    pcm_wav = tmp_path / "pcm.wav"
+    with wave.open(str(pcm_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x00\x00" * 22050 * 2)
+
+    flac = tmp_path / "sample.flac"
+    sf.write(flac, np.zeros((44100, 2), dtype=np.float32), 44100)
+
+    real_import = builtins.__import__
+
+    def _no_soundfile(name: str, *a: Any, **kw: Any) -> Any:
+        if name == "soundfile" or name.startswith("soundfile."):
+            raise ModuleNotFoundError("No module named 'soundfile'")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _no_soundfile)
+
+    # With external runtime: reads float WAV and FLAC via runtime subprocess.
+    assert audio_duration_sec(float_wav, python_exe=Path(sys.executable)) == pytest.approx(0.5, abs=1e-4)
+    assert audio_duration_sec(flac, python_exe=Path(sys.executable)) == pytest.approx(1.0, abs=1e-4)
+
+    # Without external runtime: PCM WAV falls back to wave; non-PCM raises a clear error.
+    missing_py = tmp_path / "missing_python.exe"
+    assert audio_duration_sec(pcm_wav, python_exe=missing_py) == pytest.approx(0.5, abs=1e-4)
+    with pytest.raises(RuntimeError, match="external Python runtime"):
+        _ = audio_duration_sec(flac, python_exe=missing_py)
+
+    # Runner executes the worker step externally while GUI has no soundfile.
+    spec = _make_roformer_spec(spec_id="bs_roformer.bench_thin_gui")
+    task = BenchmarkTask(
+        spec,
+        {"chunk_preset": "big", "roformer_overlap": 2},
+        DevicePolicy(requested_device=InferenceDevice.CUDA),
+        ArtifactPolicy(offline_mode=True),
+    )
+
+    class _WorkerBackedQueue:
+        def __init__(self) -> None:
+            self._job: Job | None = None
+
+        def enqueue_snapshot(self, snapshot: JobRequestSnapshot) -> Job:
+            job = Job(
+                id=snapshot.job_id,
+                input_file=snapshot.input_file,
+                output_dir=snapshot.output_policy.target_dir,
+                model_id=snapshot.model_spec_snapshot.id,
+                snapshot=snapshot,
+            )
+            self._job = job
+            return job
+
+        def start_processing(self) -> None:
+            assert self._job is not None
+            self._job.result = JobResult(
+                job_id=self._job.id,
+                status="Finished",
+                output_dir=self._job.output_dir,
+                manifest_path=str(Path(self._job.output_dir) / "manifest.json"),
+                resolved_device="cuda:0",
+                resolved_options={"chunk_preset": "big", "roformer_overlap": 2, "precision": "fp16"},
+                source_sample_rate=44100,
+                processing_sample_rate=44100,
+                export_sample_rate=44100,
+                attenuation_factor=1.0,
+                skipped_existing=False,
+                reused_from_job_id=None,
+                created_files=(
+                    ExportedFileInfo(
+                        stem="vocals",
+                        kind="stem",
+                        path=str(Path(self._job.output_dir) / "vocals.wav"),
+                        format="wav",
+                        sample_rate=44100,
+                        channels=2,
+                        duration_samples=22050,
+                        peak=0.1,
+                        size_bytes=128,
+                    ),
+                ),
+                existing_files=(),
+                telemetry=RuntimeTelemetry(processing_time_sec=0.25, peak_vram_reserved_gb=1.5, gpu_name="G1"),
+            )
+            self._job.set_phase(JobPhase.FINISHED)
+
+        def cancel_current(self) -> None:
+            pass
+
+        def remove_job(self, _job_id: str) -> None:
+            pass
+
+    outcomes = BenchmarkRunner(
+        _WorkerBackedQueue(), None, input_file=pcm_wav, warmup=False, poll_interval_sec=0.001
+    ).run([task])
+    assert outcomes[0].record is not None and outcomes[0].record.duration_sec == pytest.approx(0.5, abs=1e-4)
