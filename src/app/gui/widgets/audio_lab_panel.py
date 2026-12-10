@@ -14,7 +14,7 @@ from typing import Any, cast, final
 
 from app.audio.scanner import SUPPORTED_AUDIO_PATTERNS, scan_audio_files
 from app.audio_engine.contracts import MixerSessionRequest, TrackSource
-from app.audio_lab.contracts import DSP_OPERATIONS, AudioAnalysisReport, DspStepSpec
+from app.audio_lab.contracts import DSP_OPERATIONS, AudioAnalysisReport, DspStepSpec, analysis_warning_codes
 from app.audio_lab.runner import run_analyze_subprocess, run_dsp_subprocess
 from app.core.i18n import get_translations
 from app.core.logging import get_logger
@@ -34,6 +34,7 @@ from app.inference.chains import (
     ChainStep,
     DspStep,
     SeparateStep,
+    inspect_chain_steps,
     load_builtin_chains,
     validate_chain_spec,
 )
@@ -582,13 +583,12 @@ class AudioLabPanel(ttk.Frame):
                 trail=report.trailing_silence_sec,
             )
         )
-        warns: list[str] = []
-        if report.clipped_samples > 0 or report.true_peak_dbtp > -0.1:
-            warns.append(t.warn_clipping_fmt.format(count=report.clipped_samples))
-        if abs(report.dc_offset) >= 0.005:
-            warns.append(t.warn_dc)
-        if report.leading_silence_sec >= 0.4 or report.trailing_silence_sec >= 0.4:
-            warns.append(t.warn_silence)
+        warn_map = {
+            "clipping": t.warn_clipping_fmt.format(count=report.clipped_samples),
+            "dc_offset": t.warn_dc,
+            "edge_silence": t.warn_silence,
+        }
+        warns = [warn_map[code] for code in analysis_warning_codes(report) if code in warn_map]
         self.warnings_var.set("  |  ".join(warns))
         _ = self.warnings_lbl.config(foreground=COLOR_STATUS_WARNING if warns else COLOR_STATUS_SUCCESS)
 
@@ -722,27 +722,14 @@ class AudioLabPanel(ttk.Frame):
         for iid in self.steps_tree.get_children():
             self.steps_tree.delete(iid)
 
-        missing: list[str] = []
-        for idx, step in enumerate(self._current_chain_steps):
-            kind_lbl, target_lbl, params_lbl = _format_step_summary(step)
-            status_lbl = t.status_ready
-            if isinstance(step, SeparateStep):
-                spec = self.model_manager.get_model_spec(step.model_id)
-                if spec is None:
-                    status_lbl = t.status_invalid
-                else:
-                    target_lbl = spec.name
-                    avail = set(spec.stems) | {d.name for d in spec.derived_outputs}
-                    if step.stem_selector not in avail:
-                        status_lbl = t.status_invalid
-                    else:
-                        meta = self.model_manager.get_model(spec.id)
-                        if meta is None or not meta.installed:
-                            status_lbl = t.status_missing
-                            if spec.id not in missing:
-                                missing.append(spec.id)
+        statuses, _errors, missing = inspect_chain_steps(self._current_chain_steps, self.model_manager)
+        status_labels = {"ready": t.status_ready, "missing": t.status_missing, "invalid": t.status_invalid}
+        for idx, (step, st) in enumerate(zip(self._current_chain_steps, statuses, strict=True)):
+            kind_lbl, _target_lbl, params_lbl = _format_step_summary(step)
             _ = self.steps_tree.insert(
-                "", "end", values=(f"{idx + 1}", kind_lbl, target_lbl, params_lbl, status_lbl)
+                "",
+                "end",
+                values=(f"{idx + 1}", kind_lbl, st.display_target, params_lbl, status_labels.get(st.status, st.status)),
             )
 
         self._missing_model_ids = tuple(missing)

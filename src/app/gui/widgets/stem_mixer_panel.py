@@ -21,6 +21,7 @@ from app.audio_engine.contracts import (
     PlayerTelemetry,
     TrackSource,
     build_session_from_manifest,
+    infer_export_format_from_path,
 )
 from app.core.i18n import get_translations
 from app.gui.styles import (
@@ -31,7 +32,6 @@ from app.gui.styles import (
     COLOR_STATUS_WARNING,
     COLOR_TEXT_MUTED,
 )
-from app.inference.protocol import AudioExportFormat
 
 _WAVE_HEIGHT = 44
 
@@ -534,14 +534,7 @@ class StemMixerPanel(ttk.LabelFrame):
         if not out_path:
             return
         target = Path(out_path)
-        suf = target.suffix.lower()
-        fmt = (
-            AudioExportFormat.FLAC
-            if suf == ".flac"
-            else AudioExportFormat.MP3_320
-            if suf == ".mp3"
-            else AudioExportFormat.WAV_24
-        )
+        fmt = infer_export_format_from_path(target)
         _ = self.btn_save_mix.config(state="disabled")
         seq = self._load_seq
 

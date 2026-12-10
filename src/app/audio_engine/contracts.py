@@ -11,6 +11,7 @@ from typing import Literal, cast
 from app.core.validation import ContractValidationError, require_dict, require_float, require_int, require_str
 from app.inference.contracts import ExportedFileInfo, JobResult, PublishManifest
 from app.inference.job import Job
+from app.inference.protocol import AudioExportFormat
 
 TrackKind = Literal["original", "stem", "derived", "residual"]
 AbMode = Literal["mix", "original"]
@@ -224,6 +225,16 @@ def build_session_from_job(job: Job, *, model_display_name: str = "") -> MixerSe
         preferred_sample_rate=res.export_sample_rate,
         warnings=res.warnings,
     )
+
+
+def infer_export_format_from_path(target: Path) -> AudioExportFormat:
+    """Infers custom-mix export codec from file extension (defaults to WAV 24-bit)."""
+    suf = target.suffix.lower()
+    if suf == ".flac":
+        return AudioExportFormat.FLAC
+    if suf == ".mp3":
+        return AudioExportFormat.MP3_320
+    return AudioExportFormat.WAV_24
 
 
 def build_session_from_manifest(manifest_path: Path, *, original_override: Path | None = None) -> MixerSessionRequest:

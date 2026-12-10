@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BS-RoFormer Infer Studio</title>
+<link rel="stylesheet" href="css/theme.css">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="boot">
+  <div class="core">
+    <div class="ring"><span>BS</span></div>
+    <div class="msg" id="boot-msg">Initializing</div>
+    <button class="ghost skip" id="boot-skip" type="button">Skip ›</button>
+  </div>
+</div>
+
+<div class="app" id="app">
+  <header class="top">
+    <div class="brand">
+      <div class="emblem" aria-hidden="true">BS</div>
+      <div><b>ROFORMER</b><small id="brand-caption">Stem separation system</small></div>
+    </div>
+    <nav aria-label="Sections">
+      <div class="label" id="nav-caption">» Global navigator</div>
+      <div class="items" id="nav"></div>
+    </nav>
+  </header>
+
+  <main class="page" id="page-separate"></main>
+  <main class="page" id="page-mixer"></main>
+  <main class="page" id="page-lab"></main>
+  <main class="page" id="page-models"></main>
+  <main class="page" id="page-bench"></main>
+  <main class="page" id="page-settings"></main>
+
+  <aside class="rail" id="rail"></aside>
+  <section class="panel dock" id="dock"></section>
+  <footer class="foot"><span id="foot-left">» Separate</span><span id="foot-mid"></span><span id="foot-right"></span></footer>
+</div>
+<div id="modal-root"></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

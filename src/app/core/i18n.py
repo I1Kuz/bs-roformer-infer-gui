@@ -405,6 +405,123 @@ class HelpDialogTranslations:
 
 @final
 @dataclass(frozen=True, slots=True)
+class WebTranslations:
+    nav_separate: str
+    nav_mixer: str
+    nav_lab: str
+    nav_models: str
+    nav_bench: str
+    nav_settings: str
+    nav_caption: str
+    brand_caption: str
+    panel_source: str
+    panel_source_sub: str
+    panel_engine: str
+    panel_engine_sub: str
+    panel_output: str
+    panel_output_sub: str
+    panel_system: str
+    panel_now: str
+    panel_downloads: str
+    panel_queue: str
+    panel_queue_sub: str
+    drop_title: str
+    drop_hint: str
+    btn_add_files: str
+    btn_add_folder: str
+    btn_change_model: str
+    btn_engage: str
+    btn_stop: str
+    btn_clear_finished: str
+    btn_clear_all: str
+    btn_browse: str
+    btn_open: str
+    btn_remove: str
+    advanced_params: str
+    stems_label: str
+    format_label: str
+    target_label: str
+    input_label: str
+    tracks_fmt: str
+    queue_summary_fmt: str
+    queue_empty: str
+    worker_online: str
+    worker_starting: str
+    worker_offline: str
+    device_label: str
+    gpu_label: str
+    vram_label: str
+    now_idle: str
+    models_search: str
+    models_installed_only: str
+    models_recommended: str
+    models_favorites: str
+    models_all_arch: str
+    models_count_fmt: str
+    btn_use_model: str
+    btn_download: str
+    btn_cancel: str
+    btn_favorite: str
+    btn_unfavorite: str
+    status_installed: str
+    status_online: str
+    status_downloading: str
+    status_active: str
+    legacy_hint: str
+    section_general: str
+    section_processing: str
+    section_output: str
+    section_network: str
+    animations: str
+    saved: str
+    boot_title: str
+    error_title: str
+    no_output_folder: str
+    panel_transport: str
+    panel_transport_sub: str
+    panel_channels: str
+    panel_channels_sub: str
+    panel_master: str
+    panel_master_sub: str
+    panel_analysis: str
+    panel_analysis_sub: str
+    panel_chain: str
+    panel_chain_sub: str
+    panel_lab_run: str
+    panel_lab_run_sub: str
+    lufs_label: str
+    lra_label: str
+    true_peak_label: str
+    rms_label: str
+    bpm_label: str
+    key_label: str
+    silence_label: str
+    diagnostics_label: str
+    btn_pick_file: str
+    btn_validate_chain: str
+    export_format_label: str
+    mix_hint_ab: str
+    modal_cancel: str
+    modal_confirm: str
+    chain_custom_badge: str
+    panel_bench_setup: str
+    panel_bench_setup_sub: str
+    panel_bench_results: str
+    panel_bench_results_sub: str
+    panel_bench_history: str
+    panel_bench_history_sub: str
+    bench_select_installed: str
+    bench_select_all: str
+    bench_clear_selection: str
+    bench_clear_history: str
+    bench_empty_outcomes: str
+    bench_empty_history: str
+    bench_models_label: str
+    bench_ab_btn: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class AppTranslations:
     app_title: str
     loading: LoadingTranslations
@@ -418,6 +535,7 @@ class AppTranslations:
     help_dialog: HelpDialogTranslations
     preview: PreviewTranslations
     lab: LabTranslations
+    web: WebTranslations
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +1004,120 @@ _EN_TRANSLATIONS = AppTranslations(
         save_preset_prompt="Enter preset name:",
         err_title="AI Audio Lab Error",
         chain_done_fmt="Chain finished: {count} track(s) -> {out_dir}",
+    ),
+    web=WebTranslations(
+        nav_separate='Separate',
+        nav_mixer='Mixer',
+        nav_lab='Lab',
+        nav_models='Models',
+        nav_bench='Bench',
+        nav_settings='Settings',
+        nav_caption='Global navigator',
+        brand_caption='Stem separation system',
+        panel_source='Source',
+        panel_source_sub='input matrix',
+        panel_engine='Engine',
+        panel_engine_sub='neural core',
+        panel_output='Output',
+        panel_output_sub='export grid',
+        panel_system='System',
+        panel_now='Now',
+        panel_downloads='Downloads',
+        panel_queue='Auxiliary panel',
+        panel_queue_sub='process queue',
+        drop_title='Drop audio here',
+        drop_hint='or choose files / a folder',
+        btn_add_files='Add files',
+        btn_add_folder='Add folder',
+        btn_change_model='Change model',
+        btn_engage='Engage',
+        btn_stop='Stop',
+        btn_clear_finished='Clear finished',
+        btn_clear_all='Clear all',
+        btn_browse='Browse',
+        btn_open='Open',
+        btn_remove='Remove',
+        advanced_params='Advanced parameters',
+        stems_label='Stems',
+        format_label='Format',
+        target_label='Target',
+        input_label='Input folder',
+        tracks_fmt='{count} tracks queued',
+        queue_summary_fmt='{pending} pending · {done} done · {failed} failed',
+        queue_empty='Queue is empty. Drop audio files or a folder.',
+        worker_online='Worker online',
+        worker_starting='Starting worker',
+        worker_offline='Worker offline',
+        device_label='Device',
+        gpu_label='GPU',
+        vram_label='VRAM',
+        now_idle='Idle',
+        models_search='Search models',
+        models_installed_only='Installed only',
+        models_recommended='Recommended',
+        models_favorites='Favorites',
+        models_all_arch='All architectures',
+        models_count_fmt='{shown} of {total} models',
+        btn_use_model='Use model',
+        btn_download='Download',
+        btn_cancel='Cancel',
+        btn_favorite='Favorite',
+        btn_unfavorite='Unfavorite',
+        status_installed='Installed',
+        status_online='Online',
+        status_downloading='Downloading',
+        status_active='Active',
+        legacy_hint='This section is still in the classic interface. Start the app with --ui=tk to use it.',
+        section_general='General',
+        section_processing='Processing',
+        section_output='Output policies',
+        section_network='Network',
+        animations='Interface animations',
+        saved='Saved',
+        boot_title='System boot',
+        error_title='Something went wrong',
+        no_output_folder='Choose an output folder first.',
+        panel_transport='Transport',
+        panel_transport_sub='waveform & A/B deck',
+        panel_channels='Stems',
+        panel_channels_sub='channel strips',
+        panel_master='Master',
+        panel_master_sub='bus & export',
+        panel_analysis='Analyzer',
+        panel_analysis_sub='loudness & tonal metrics',
+        panel_chain='Pipeline',
+        panel_chain_sub='multi-step builder',
+        panel_lab_run='Execute',
+        panel_lab_run_sub='runner & results',
+        lufs_label='Integrated LUFS',
+        lra_label='Loudness Range',
+        true_peak_label='True Peak',
+        rms_label='RMS Level',
+        bpm_label='Tempo (BPM)',
+        key_label='Musical Key',
+        silence_label='Edge Silence',
+        diagnostics_label='Diagnostics',
+        btn_pick_file='Choose file',
+        btn_validate_chain='Validate',
+        export_format_label='Export codec',
+        mix_hint_ab='Space: Play/Pause · Drag or click wave to seek · Double-click fader to reset',
+        modal_cancel='Cancel',
+        modal_confirm='Add step',
+        chain_custom_badge='Custom',
+        panel_bench_setup='Setup',
+        panel_bench_setup_sub='test audio & models',
+        panel_bench_results='Results',
+        panel_bench_results_sub='live comparison',
+        panel_bench_history='History',
+        panel_bench_history_sub='saved runs',
+        bench_select_installed='Installed',
+        bench_select_all='All',
+        bench_clear_selection='Clear',
+        bench_clear_history='Clear history',
+        bench_empty_outcomes='Select one or more models and run a benchmark to compare speed and memory.',
+        bench_empty_history='No saved benchmark measurements yet.',
+        bench_models_label='Models',
+        bench_ab_btn='A/B',
     ),
 )
 
@@ -1356,6 +1588,120 @@ _UK_TRANSLATIONS = AppTranslations(
         save_preset_prompt="Введіть назву пресету:",
         err_title="Помилка AI Audio Lab",
         chain_done_fmt="Ланцюг завершено: {count} трек(ів) -> {out_dir}",
+    ),
+    web=WebTranslations(
+        nav_separate='Розділення',
+        nav_mixer='Мікшер',
+        nav_lab='Лабораторія',
+        nav_models='Моделі',
+        nav_bench='Бенчмарк',
+        nav_settings='Налаштування',
+        nav_caption='Глобальна навігація',
+        brand_caption='Система розділення доріжок',
+        panel_source='Джерело',
+        panel_source_sub='вхідні файли',
+        panel_engine='Рушій',
+        panel_engine_sub='нейромережа',
+        panel_output='Вихід',
+        panel_output_sub='експорт',
+        panel_system='Система',
+        panel_now='Зараз',
+        panel_downloads='Завантаження',
+        panel_queue='Допоміжна панель',
+        panel_queue_sub='черга обробки',
+        drop_title='Перетягніть аудіо сюди',
+        drop_hint='або оберіть файли / теку',
+        btn_add_files='Додати файли',
+        btn_add_folder='Додати теку',
+        btn_change_model='Змінити модель',
+        btn_engage='Запуск',
+        btn_stop='Стоп',
+        btn_clear_finished='Прибрати завершені',
+        btn_clear_all='Очистити все',
+        btn_browse='Огляд',
+        btn_open='Відкрити',
+        btn_remove='Прибрати',
+        advanced_params='Розширені параметри',
+        stems_label='Доріжки',
+        format_label='Формат',
+        target_label='Куди',
+        input_label='Вхідна тека',
+        tracks_fmt='{count} треків у черзі',
+        queue_summary_fmt='{pending} очікують · {done} готово · {failed} помилок',
+        queue_empty='Черга порожня. Перетягніть аудіофайли або теку.',
+        worker_online='Воркер готовий',
+        worker_starting='Запуск воркера',
+        worker_offline='Воркер недоступний',
+        device_label='Пристрій',
+        gpu_label='GPU',
+        vram_label='VRAM',
+        now_idle='Очікування',
+        models_search='Пошук моделей',
+        models_installed_only='Лише встановлені',
+        models_recommended='Рекомендовані',
+        models_favorites='Обрані',
+        models_all_arch='Усі архітектури',
+        models_count_fmt='{shown} з {total} моделей',
+        btn_use_model='Використати',
+        btn_download='Завантажити',
+        btn_cancel='Скасувати',
+        btn_favorite='В обрані',
+        btn_unfavorite='Прибрати з обраних',
+        status_installed='Встановлено',
+        status_online='Онлайн',
+        status_downloading='Завантаження',
+        status_active='Активна',
+        legacy_hint='Цей розділ поки що є в класичному інтерфейсі. Запустіть застосунок з --ui=tk.',
+        section_general='Загальні',
+        section_processing='Обробка',
+        section_output='Політики виводу',
+        section_network='Мережа',
+        animations='Анімації інтерфейсу',
+        saved='Збережено',
+        boot_title='Запуск системи',
+        error_title='Щось пішло не так',
+        no_output_folder='Спочатку оберіть вихідну теку.',
+        panel_transport='Транспорт',
+        panel_transport_sub='хвиля та A/B дека',
+        panel_channels='Стеми',
+        panel_channels_sub='канальні смуги',
+        panel_master='Мастер',
+        panel_master_sub='шина та експорт',
+        panel_analysis='Аналізатор',
+        panel_analysis_sub='гучність і тональність',
+        panel_chain='Конвеєр',
+        panel_chain_sub='конструктор кроків',
+        panel_lab_run='Запуск',
+        panel_lab_run_sub='прогрес і результати',
+        lufs_label='Інтегр. LUFS',
+        lra_label='Динамічний діапазон',
+        true_peak_label='True Peak',
+        rms_label='Рівень RMS',
+        bpm_label='Темп (BPM)',
+        key_label='Тональність',
+        silence_label='Тиша на краях',
+        diagnostics_label='Діагностика',
+        btn_pick_file='Обрати файл',
+        btn_validate_chain='Перевірити',
+        export_format_label='Кодек експорту',
+        mix_hint_ab='Пробіл: Грати/Пауза · Клік по хвилі: перемотка · Подвійний клік фейдера: скид',
+        modal_cancel='Скасувати',
+        modal_confirm='Додати крок',
+        chain_custom_badge='Власний',
+        panel_bench_setup='Налаштування',
+        panel_bench_setup_sub='тестове аудіо та моделі',
+        panel_bench_results='Результати',
+        panel_bench_results_sub='порівняння запуску',
+        panel_bench_history='Історія',
+        panel_bench_history_sub='збережені виміри',
+        bench_select_installed='Встановлені',
+        bench_select_all='Усі',
+        bench_clear_selection='Скинути',
+        bench_clear_history='Очистити історію',
+        bench_empty_outcomes='Оберіть одну чи кілька моделей та запустіть бенчмарк для порівняння швидкості та пам’яті.',
+        bench_empty_history='Збережених вимірів бенчмарку ще немає.',
+        bench_models_label='Моделі',
+        bench_ab_btn='A/B',
     ),
 )
 

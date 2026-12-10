@@ -152,6 +152,18 @@ class AudioAnalysisReport:
         )
 
 
+def analysis_warning_codes(report: AudioAnalysisReport) -> list[str]:
+    """Returns deterministic diagnostic warning keys for an AudioAnalysisReport."""
+    codes: list[str] = []
+    if report.clipped_samples > 0 or report.true_peak_dbtp > -0.1:
+        codes.append("clipping")
+    if abs(report.dc_offset) >= 0.005:
+        codes.append("dc_offset")
+    if report.leading_silence_sec >= 0.4 or report.trailing_silence_sec >= 0.4:
+        codes.append("edge_silence")
+    return codes
+
+
 def _validate_dsp_params(op: DspOp, raw: Mapping[str, object]) -> MappingProxyType[str, int | float | bool | str]:
     clean: dict[str, int | float | bool | str] = {}
     if op == "trim_silence":

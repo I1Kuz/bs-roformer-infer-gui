@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BS-RoFormer // PROPHECY concept — SEPARATE</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg-0:#1a0508;--bg-1:#3b0b12;--bg-2:#5a1019;--bg-3:#6e1520;--line:#8a2a36;--line-hi:#b8414f;
+  --accent:#3fd6cf;--accent-2:#9ff3ee;--accent-dim:#1d6e6a;--warn:#ffb547;--error:#ff5c7a;--ok:#7cf08a;
+  --text:#f4e4e6;--text-dim:#c19aa0;--mono:'Share Tech Mono',monospace;--head:'Rajdhani',sans-serif;
+  --hatch:repeating-linear-gradient(135deg,rgba(255,255,255,.035) 0 1px,transparent 1px 4px);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:radial-gradient(ellipse at 50% 0%,#5a0f18 0%,var(--bg-0) 70%);color:var(--text);font:13px/1.45 var(--mono);display:flex;justify-content:center;padding:18px}
+.app{width:1180px;min-height:760px;display:grid;grid-template-columns:1fr 250px;grid-template-rows:auto 1fr auto auto;gap:8px;position:relative}
+.corner{position:absolute;width:14px;height:14px;border:1px solid var(--line-hi)}
+.c1{left:-8px;top:-8px;border-right:0;border-bottom:0}.c2{right:-8px;top:-8px;border-left:0;border-bottom:0}
+.c3{left:-8px;bottom:-8px;border-right:0;border-top:0}.c4{right:-8px;bottom:-8px;border-left:0;border-top:0}
+.panel{background:linear-gradient(180deg,var(--bg-1),#2c080d);border:1px solid var(--line);position:relative;animation:boot .55s cubic-bezier(.2,.8,.2,1) both}
+.panel:nth-child(2){animation-delay:.05s}.panel:nth-child(3){animation-delay:.1s}.panel:nth-child(4){animation-delay:.15s}
+@keyframes boot{from{opacity:0;transform:translateY(8px);clip-path:inset(0 0 100% 0)}to{opacity:1;transform:none;clip-path:inset(0)}}
+@media (prefers-reduced-motion:reduce){.panel{animation:none}}
+.ph{display:flex;align-items:center;gap:8px;height:26px;padding:0 8px;background:linear-gradient(180deg,var(--bg-3),var(--bg-2));border-bottom:1px solid var(--line)}
+.puck{width:16px;height:8px;border-radius:4px;border:1px solid var(--line-hi);background:#2a070c;box-shadow:inset 0 0 4px #000}
+.ph h3{margin:0;font:700 13px/1 var(--head);letter-spacing:.14em;text-transform:uppercase}
+.ph h3 sup{font-size:8px;opacity:.7}
+.ph .sub{font-size:9px;color:var(--text-dim);letter-spacing:.08em;text-transform:uppercase}
+.ph .ticks{margin-left:auto;color:var(--line-hi);letter-spacing:2px;font-size:10px}
+.pb{padding:12px;background-image:var(--hatch)}
+.top{grid-column:1/3;display:flex;align-items:stretch;gap:8px}
+.brand{display:flex;align-items:center;gap:10px;padding:8px 14px;background:linear-gradient(180deg,#1f6f6c,#0f3e3c);border:1px solid #2fa7a1;min-width:250px}
+.emblem{width:38px;height:38px;border-radius:50%;border:2px solid var(--accent-2);display:grid;place-items:center;font:700 14px var(--head);color:var(--accent-2);box-shadow:0 0 12px rgba(63,214,207,.45),inset 0 0 8px rgba(0,0,0,.6)}
+.brand b{display:block;font:700 16px/1 var(--head);letter-spacing:.12em}
+.brand small{font-size:9px;color:var(--accent-2);letter-spacing:.12em}
+nav{flex:1;display:flex;flex-direction:column;border:1px solid var(--line);background:var(--bg-1)}
+nav .label{font-size:9px;color:var(--text-dim);padding:4px 10px;border-bottom:1px solid var(--line);letter-spacing:.14em}
+nav .items{display:flex;flex:1}
+nav a{flex:1;display:grid;place-items:center;font:700 14px var(--head);letter-spacing:.16em;color:var(--text);text-decoration:none;border-right:1px solid var(--line);position:relative}
+nav a:last-child{border-right:0}
+nav a:hover{background:rgba(63,214,207,.08);color:var(--accent-2)}
+nav a.on{color:#06201f;background:linear-gradient(180deg,var(--accent-2),var(--accent))}
+nav a .k{position:absolute;bottom:2px;right:5px;font:9px var(--mono);opacity:.45}
+.main{display:grid;grid-template-columns:1fr 1.25fr 1fr;gap:8px}
+.drop{border:1px dashed var(--line-hi);padding:18px;text-align:center;color:var(--text-dim);background:rgba(0,0,0,.18)}
+.drop b{display:block;color:var(--accent-2);font:700 15px var(--head);letter-spacing:.12em;margin-bottom:4px}
+.row{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px dotted rgba(184,65,79,.5)}
+.row span:first-child{color:var(--text-dim);text-transform:uppercase;font-size:11px;letter-spacing:.08em}
+.chev{color:var(--accent)}
+.model{display:flex;gap:10px;align-items:center;padding:10px;border:1px solid var(--line);background:rgba(0,0,0,.25)}
+.model .ico{width:44px;height:44px;border:1px solid var(--accent-dim);display:grid;place-items:center;color:var(--accent);font:700 12px var(--head);background:radial-gradient(circle,#0f3e3c,#071c1b)}
+.model b{font:700 15px var(--head);letter-spacing:.06em;display:block}
+.model small{color:var(--text-dim)}
+.tag{display:inline-block;font-size:10px;padding:1px 6px;border:1px solid var(--accent-dim);color:var(--accent-2);margin:4px 4px 0 0;letter-spacing:.06em}
+.seg{display:flex;margin:10px 0 4px;border:1px solid var(--line)}
+.seg button{flex:1;background:transparent;border:0;border-right:1px solid var(--line);color:var(--text);font:700 11px var(--head);letter-spacing:.04em;padding:7px 2px;cursor:pointer}
+.seg button:last-child{border-right:0}
+.seg button.on{background:var(--accent);color:#06201f}
+.slider{margin:10px 0}
+.slider label{display:flex;justify-content:space-between;font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:.08em}
+.slider label b{color:var(--accent-2);font-weight:400}
+.track{height:6px;background:#22060b;border:1px solid var(--line);margin-top:5px;position:relative}
+.track i{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,var(--accent-dim),var(--accent))}
+.track i::after{content:"";position:absolute;right:-5px;top:-5px;width:10px;height:14px;background:var(--accent-2);box-shadow:0 0 8px var(--accent)}
+.more{display:block;margin-top:10px;color:var(--accent);font-size:11px;letter-spacing:.1em;text-decoration:none}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{padding:5px 10px;border:1px solid var(--line-hi);font:600 13px var(--head);letter-spacing:.08em;cursor:pointer;user-select:none}
+.chip.on{border-color:var(--accent);color:var(--accent-2);background:rgba(63,214,207,.1);box-shadow:inset 0 0 0 1px rgba(63,214,207,.25)}
+.chip.d{border-style:dashed}
+.engage{grid-column:1/2;display:flex;gap:8px;align-items:stretch}
+.engage .hint{flex:1;display:flex;align-items:center;padding:0 12px;border:1px solid var(--line);background:var(--bg-1);color:var(--text-dim);font-size:11px;letter-spacing:.06em}
+.go{min-width:260px;border:1px solid var(--accent-2);background:linear-gradient(180deg,#5ff0e8,#1fa39c);color:#03201e;font:700 20px var(--head);letter-spacing:.28em;cursor:pointer;box-shadow:0 0 18px rgba(63,214,207,.35);position:relative;overflow:hidden}
+.go::after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 30%,rgba(255,255,255,.45) 50%,transparent 70%);transform:translateX(-100%);animation:sweep 3.2s infinite}
+@keyframes sweep{60%,100%{transform:translateX(100%)}}
+.go:hover{filter:brightness(1.1)}
+.rail{grid-row:2/5;grid-column:2;display:flex;flex-direction:column;gap:8px}
+.meter{margin:8px 0}
+.meter .bar{height:10px;border:1px solid var(--line);background:#22060b;position:relative;overflow:hidden}
+.meter .bar i{position:absolute;inset:0 auto 0 0;background:repeating-linear-gradient(90deg,var(--accent) 0 6px,transparent 6px 8px)}
+.meter .bar.w i{background:repeating-linear-gradient(90deg,var(--warn) 0 6px,transparent 6px 8px)}
+.meter label{display:flex;justify-content:space-between;font-size:10px;color:var(--text-dim);letter-spacing:.1em}
+.led{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok);margin-right:6px;animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.4}}
+.dock{grid-column:1/2}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{font:700 11px var(--head);letter-spacing:.14em;text-align:left;color:var(--text-dim);padding:4px 8px;border-bottom:1px solid var(--line)}
+td{padding:6px 8px;border-bottom:1px dotted rgba(184,65,79,.4)}
+tr.act td{background:rgba(63,214,207,.06)}
+.pg{height:6px;background:#22060b;border:1px solid var(--line);position:relative;min-width:120px}
+.pg i{position:absolute;inset:0 auto 0 0;background:var(--accent);box-shadow:0 0 6px var(--accent)}
+.st-ok{color:var(--ok)}.st-run{color:var(--accent-2)}.st-err{color:var(--error)}
+.st-err::before{content:"⚠ "}
+.foot{grid-column:1/3;display:flex;justify-content:space-between;font-size:10px;color:var(--text-dim);letter-spacing:.12em;padding:2px 4px}
+.mini{font-size:10px;color:var(--text-dim);letter-spacing:.1em;text-transform:uppercase;margin:8px 0 4px}
+.menu{float:right;color:var(--text-dim);cursor:pointer;font-size:14px;line-height:1}
+</style>
+</head>
+<body>
+<div class="app">
+  <i class="corner c1"></i><i class="corner c2"></i><i class="corner c3"></i><i class="corner c4"></i>
+
+  <div class="top">
+    <div class="brand"><div class="emblem">BS</div><div><b>ROFORMER</b><small>STEM SEPARATION SYSTEM // V2</small></div></div>
+    <nav>
+      <div class="label">» GLOBAL NAVIGATOR</div>
+      <div class="items">
+        <a class="on" href="#">SEPARATE<span class="k">F1</span></a>
+        <a href="#">MIXER<span class="k">F2</span></a>
+        <a href="#">LAB<span class="k">F3</span></a>
+        <a href="#">MODELS<span class="k">F4</span></a>
+        <a href="#">BENCH<span class="k">F5</span></a>
+        <a href="#">SETTINGS<span class="k">F6</span></a>
+      </div>
+    </nav>
+  </div>
+
+  <div class="main">
+    <section class="panel">
+      <div class="ph"><i class="puck"></i><h3>Source<sup>™</sup></h3><span class="sub">input matrix</span><span class="ticks">▪▪▪</span></div>
+      <div class="pb">
+        <div class="drop"><b>DROP AUDIO HERE</b>or click to browse files / folder</div>
+        <div class="mini">» Loaded</div>
+        <div class="row"><span>Folder</span><span>D:\Music\Album_01</span></div>
+        <div class="row"><span>Tracks</span><span>12 files · 48:31</span></div>
+        <div class="row"><span>Formats</span><span>FLAC ×10 · WAV ×2</span></div>
+        <a class="more" href="#">» ADD FILES</a>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><i class="puck"></i><h3>Engine<sup>™</sup></h3><span class="sub">neural core</span><span class="ticks">▪▪▪</span></div>
+      <div class="pb">
+        <div class="model">
+          <div class="ico">BSR</div>
+          <div style="flex:1"><b>BS-ROFORMER SW</b><small>bs_roformer · 6 stems · installed</small><br>
+            <span class="tag">VOCALS</span><span class="tag">MULTI-STEM</span><span class="tag">~5.5 GB VRAM</span></div>
+          <span class="menu" title="Change model">⇄</span>
+        </div>
+        <div class="seg"><button>FAST</button><button class="on">BALANCED</button><button>QUALITY</button><button>CUSTOM</button></div>
+        <div class="slider"><label>Chunk <b>BIG (~6 GB)</b></label><div class="track"><i style="width:72%"></i></div></div>
+        <div class="slider"><label>Overlap <b>4 · speed ⇄ quality</b></label><div class="track"><i style="width:40%"></i></div></div>
+        <div class="row"><span>Precision</span><span>AUTO <span class="chev">›</span> FP16</span></div>
+        <div class="row"><span>TTA</span><span>OFF</span></div>
+        <a class="more" href="#">» ADVANCED PARAMETERS (batch, arch-specific)</a>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><i class="puck"></i><h3>Output<sup>™</sup></h3><span class="sub">export grid</span><span class="ticks">▪▪▪</span></div>
+      <div class="pb">
+        <div class="mini">» Stems</div>
+        <div class="chips">
+          <span class="chip on">VOCALS</span><span class="chip on">DRUMS</span><span class="chip on">BASS</span>
+          <span class="chip">GUITAR</span><span class="chip">PIANO</span><span class="chip on">OTHER</span>
+          <span class="chip d on">INSTRUMENTAL ∑</span>
+        </div>
+        <div class="mini" style="margin-top:14px">» Format</div>
+        <div class="row"><span>Codec</span><span>WAV 32 FLOAT</span></div>
+        <div class="row"><span>Sample rate</span><span>MODEL NATIVE</span></div>
+        <div class="row"><span>Target</span><span>D:\Music\Album_01\stems</span></div>
+        <a class="more" href="#">» OUTPUT POLICIES</a>
+      </div>
+    </section>
+  </div>
+
+  <div class="engage">
+    <div class="hint">» 12 TRACKS QUEUED · EST. 6 MIN ON RTX 3060 · OUTPUT 72 FILES</div>
+    <button class="go">ENGAGE ▶</button>
+  </div>
+
+  <section class="panel dock">
+    <div class="ph"><i class="puck"></i><h3>Auxiliary panel<sup>™</sup></h3><span class="sub">process queue · downloads · log</span><span class="ticks">▪▪▪</span></div>
+    <div class="pb" style="padding:4px 8px 8px">
+      <table>
+        <tr><th>#</th><th>Track</th><th>Model</th><th>Progress</th><th>Status</th></tr>
+        <tr><td>01</td><td>Intro.flac</td><td>BS-RoFormer SW</td><td><div class="pg"><i style="width:100%"></i></div></td><td class="st-ok">DONE · 0:21</td></tr>
+        <tr class="act"><td>02</td><td>Signal_Lost.flac</td><td>BS-RoFormer SW</td><td><div class="pg"><i style="width:58%"></i></div></td><td class="st-run">SEPARATING 58%</td></tr>
+        <tr><td>03</td><td>Eclipse.wav</td><td>BS-RoFormer SW</td><td><div class="pg"><i style="width:0"></i></div></td><td>PENDING</td></tr>
+        <tr><td>04</td><td>Broken_Tape.wav</td><td>BS-RoFormer SW</td><td><div class="pg"><i style="width:0"></i></div></td><td class="st-err">UNSUPPORTED INPUT</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <aside class="rail">
+    <section class="panel">
+      <div class="ph"><i class="puck"></i><h3>System<sup>™</sup></h3><span class="ticks">▪▪</span></div>
+      <div class="pb">
+        <div><span class="led"></span>WORKER ONLINE</div>
+        <div class="meter"><label><span>VRAM</span><span>4.8 / 12.0 GB</span></label><div class="bar"><i style="width:40%"></i></div></div>
+        <div class="meter"><label><span>GPU LOAD</span><span>87%</span></label><div class="bar w"><i style="width:87%"></i></div></div>
+        <div class="meter"><label><span>RAM</span><span>3.1 GB</span></label><div class="bar"><i style="width:26%"></i></div></div>
+        <div class="row"><span>Device</span><span>CUDA:0</span></div>
+        <div class="row"><span>GPU</span><span>RTX 3060</span></div>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="ph"><i class="puck"></i><h3>Now<sup>™</sup></h3><span class="ticks">▪▪</span></div>
+      <div class="pb">
+        <div style="font:700 15px var(--head);letter-spacing:.06em">SIGNAL_LOST.FLAC</div>
+        <div class="mini">» Stage: separating · chunk 41/70</div>
+        <div class="meter"><div class="bar"><i style="width:58%"></i></div></div>
+        <div class="row"><span>Speed</span><span>14.2× RT</span></div>
+        <div class="row"><span>ETA</span><span>0:09</span></div>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="ph"><i class="puck"></i><h3>Downloads<sup>™</sup></h3><span class="ticks">▪▪</span></div>
+      <div class="pb">
+        <div class="mini">» htdemucs_6s · via huggingface</div>
+        <div class="meter"><div class="bar"><i style="width:23%"></i></div></div>
+        <div class="row"><span>Queue</span><span>2 models</span></div>
+      </div>
+    </section>
+  </aside>
+
+  <div class="foot"><span>» SEPARATE // MAINFRAME</span><span>CONCEPT MOCKUP — NOT FUNCTIONAL</span><span>EN | UK</span></div>
+</div>
+<script>
+document.querySelectorAll('.chip').forEach(c=>c.addEventListener('click',()=>c.classList.toggle('on')));
+document.querySelectorAll('.seg button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.seg button').forEach(x=>x.classList.remove('on'));b.classList.add('on')}));
+</script>
+</body>
+</html>

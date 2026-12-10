@@ -64,6 +64,11 @@ class BenchmarkStore:
         with self._lock:
             return [r for r in self._records if model_id is None or r.model_id == model_id]
 
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+            self._save_locked()
+
     def measured_vram_gb(
         self,
         model_id: str,

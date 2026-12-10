@@ -20,6 +20,7 @@ dependencies = [
     "torch",
     "torchaudio",
     "sounddevice>=0.5.0",
+    "pywebview>=5.3",
 ]
 
 [dependency-groups]

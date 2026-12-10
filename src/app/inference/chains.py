@@ -234,6 +234,17 @@ class ChainSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class StepValidationStatus:
+    """Per-step resolution and dependency readiness for UI feedback and preflight."""
+
+    step_id: str
+    status: str  # "ready" | "missing" | "invalid"
+    display_target: str
+    error: str = ""
+    resolved_model_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ChainValidationReport:
     """Static preflight validation summary before executing a ChainSpec."""
 
@@ -243,6 +254,81 @@ class ChainValidationReport:
     missing_model_ids: tuple[str, ...]
 
 
+def inspect_chain_steps(
+    steps: tuple[ChainStep, ...] | list[ChainStep],
+    model_manager: ModelManager,
+) -> tuple[list[StepValidationStatus], list[str], list[str]]:
+    """Inspects steps without mutating catalog state; returns (statuses, errors, missing_model_ids)."""
+    statuses: list[StepValidationStatus] = []
+    errors: list[str] = []
+    missing_ids: list[str] = []
+
+    for step in steps:
+        if isinstance(step, DspStep):
+            statuses.append(
+                StepValidationStatus(
+                    step_id=step.step_id,
+                    status="ready",
+                    display_target=step.dsp.operation,
+                )
+            )
+            continue
+
+        spec = model_manager.get_model_spec(step.model_id)
+        if spec is None:
+            msg = f"Step '{step.step_id}': unknown model_id '{step.model_id}'"
+            errors.append(msg)
+            statuses.append(
+                StepValidationStatus(
+                    step_id=step.step_id,
+                    status="invalid",
+                    display_target=step.model_id,
+                    error=msg,
+                )
+            )
+            continue
+
+        step_errors: list[str] = []
+        available_outputs = set(spec.stems) | {d.name for d in spec.derived_outputs}
+        if step.stem_selector not in available_outputs:
+            msg = (
+                f"Step '{step.step_id}': stem '{step.stem_selector}' is not produced by '{spec.name}' "
+                f"(available: {', '.join(sorted(available_outputs))})"
+            )
+            step_errors.append(msg)
+            errors.append(msg)
+
+        try:
+            _ = validate_model_options(spec, step.raw_options)
+        except ContractValidationError as exc:
+            msg = f"Step '{step.step_id}': invalid options ({exc})"
+            step_errors.append(msg)
+            errors.append(msg)
+
+        meta = model_manager.get_model(spec.id)
+        installed = meta is not None and meta.installed
+        if not installed and spec.id not in missing_ids:
+            missing_ids.append(spec.id)
+
+        if step_errors:
+            status = "invalid"
+        elif not installed:
+            status = "missing"
+        else:
+            status = "ready"
+        statuses.append(
+            StepValidationStatus(
+                step_id=step.step_id,
+                status=status,
+                display_target=spec.name,
+                error="; ".join(step_errors),
+                resolved_model_id=spec.id,
+            )
+        )
+
+    return statuses, errors, missing_ids
+
+
 def validate_chain_spec(
     chain: ChainSpec,
     model_manager: ModelManager,
@@ -250,33 +336,8 @@ def validate_chain_spec(
     offline_mode: bool = False,
 ) -> ChainValidationReport:
     """Validates model IDs, stem selectors, step options, and local weight availability before execution."""
-    errors: list[str] = []
+    _, errors, missing_ids = inspect_chain_steps(chain.steps, model_manager)
     warnings: list[str] = []
-    missing_ids: list[str] = []
-
-    for step in chain.steps:
-        if isinstance(step, DspStep):
-            continue
-        spec = model_manager.get_model_spec(step.model_id)
-        if spec is None:
-            errors.append(f"Step '{step.step_id}': unknown model_id '{step.model_id}'")
-            continue
-
-        available_outputs = set(spec.stems) | {d.name for d in spec.derived_outputs}
-        if step.stem_selector not in available_outputs:
-            errors.append(
-                f"Step '{step.step_id}': stem '{step.stem_selector}' is not produced by '{spec.name}' "
-                f"(available: {', '.join(sorted(available_outputs))})"
-            )
-
-        try:
-            _ = validate_model_options(spec, step.raw_options)
-        except ContractValidationError as exc:
-            errors.append(f"Step '{step.step_id}': invalid options ({exc})")
-
-        meta = model_manager.get_model(spec.id)
-        if (meta is None or not meta.installed) and spec.id not in missing_ids:
-            missing_ids.append(spec.id)
 
     if missing_ids:
         if offline_mode:
