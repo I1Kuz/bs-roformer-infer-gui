@@ -13,7 +13,6 @@ from app.inference.artifacts import ArtifactStore
 from app.inference.job import Job, JobStatus
 from app.inference.protocol import AudioExportFormat
 from app.inference.queue_manager import QueueManager
-from app.main import _requested_ui  # pyright: ignore[reportPrivateUsage]
 from app.models.local_store import LocalModelStore
 from app.models.manager import ModelManager
 from app.storage.settings import SettingsManager
@@ -34,6 +33,17 @@ class FakeQueue:
         self.started: int = 0
         self.settings: Any = None
         self.device: str = "auto"
+        self.current_job: Job | None = None
+        self.cancelled_current: int = 0
+
+    def prioritize_job(self, job_id: str) -> None:
+        job = next(j for j in self.jobs if j.id == job_id)
+        self.jobs.remove(job)
+        first = next((i for i, j in enumerate(self.jobs) if j.status == JobStatus.PENDING), len(self.jobs))
+        self.jobs.insert(first, job)
+
+    def cancel_current(self) -> None:
+        self.cancelled_current += 1
 
     def has_pending_preparations(self) -> bool:
         return False
@@ -236,11 +246,228 @@ def test_event_pump_coalesces_job_updates(ctl: tuple[AppController, FakeQueue]) 
     assert len(sent) == 1 and sent[0].startswith("window.__bsrEvents && window.__bsrEvents([")
 
 
-def test_requested_ui_flag(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BSR_UI", raising=False)
-    assert _requested_ui([]) == "tk"
-    assert _requested_ui(["--ui=web"]) == "web"
-    assert _requested_ui(["--ui", "WEB"]) == "web"
-    assert _requested_ui(["--ui=qt"]) == "tk"
-    monkeypatch.setenv("BSR_UI", "web")
-    assert _requested_ui([]) == "web"
+def test_webview_available_and_hub_lifecycle_endpoints(tmp_path: Path, ctl: tuple[AppController, FakeQueue]) -> None:
+    from app.models.contracts import ModelSource
+    from app.models.manager import ModelMetadata
+    from app.webui.app import webview_available
+
+    assert isinstance(webview_available(), bool)
+    controller, fq = ctl
+    api = WebApi(controller)
+
+    src_dir = tmp_path / "custom_src"
+    src_dir.mkdir()
+    weights = src_dir / "my_vr.ckpt"
+    weights.write_bytes(b"not-a-valid-zip-checkpoint")
+    cfg = src_dir / "my_vr.yaml"
+    cfg.write_text("inference:\n  dim_t: 256\n", encoding="utf-8")
+
+    try:
+        with patch.object(api, "_dialog", return_value=[str(weights)]):
+            picked = api.pick_weights_file()
+        assert picked["ok"] is True
+        assert picked["data"]["suggested_name"] == "my_vr"
+        assert picked["data"]["config_path"] == str(cfg)
+
+        # Invalid checkpoint is rejected with structured ControllerError envelope
+        bad_imp = api.import_local_model("Bad VR", "vr", str(weights), str(cfg), "copy")
+        assert bad_imp["ok"] is False
+
+        # Valid local model registered in manager exercises verify, BUSY guard, remove, and cleanup envelopes
+        base_spec = controller.model_manager.get_model_spec(MODEL_ID)
+        assert base_spec is not None
+        local_dict = base_spec.to_dict()
+        local_dict["id"] = "local.test-vr-000011112222"
+        local_dict["revision"] = "local-000011112222"
+        local_dict["name"] = "Custom VR"
+        local_dict["source"] = ModelSource.LOCAL.value
+        local_spec = type(base_spec).from_dict(local_dict)
+
+        with patch.object(controller.model_manager, "import_local_model", return_value=local_spec):
+            controller.model_manager.specs[local_spec.id] = local_spec
+            controller.model_manager.models[local_spec.id] = ModelMetadata(
+                id=local_spec.id,
+                name="Custom VR",
+                category="Custom / Local",
+                stems=["vocals"],
+                checkpoint="my_vr.ckpt",
+                installed=True,
+                architecture=local_spec.architecture,
+                backend_id=local_spec.backend_id,
+                source=ModelSource.LOCAL.value,
+            )
+            imp = api.import_local_model("Custom VR", "vr", str(weights), str(cfg), "copy")
+        assert imp["ok"] is True and imp["data"]["model_id"] == local_spec.id
+
+        ver = controller.verify_model(local_spec.id)
+        assert "message" in ver
+
+        fq.jobs.append(Job(id="busy1", input_file="a.wav", output_dir="out", model_id=local_spec.id))
+        busy_ver = api.verify_model(local_spec.id)
+        assert busy_ver["ok"] is False and busy_ver["error"]["code"] == "BUSY"
+        fq.jobs.clear()
+
+        with patch.object(controller.model_manager, "remove_local_model", return_value=True):
+            rem = api.remove_local_model(local_spec.id)
+        assert rem["ok"] is True
+
+        cleaned = api.cleanup_storage("all")
+        assert cleaned["ok"] is True and cleaned["data"]["freed_mb"] == 0.0
+    finally:
+        controller.close()
+
+
+# --- queue row actions, local model edit, background integrity check ---------------------------------
+
+
+def _job(job_id: str, status: JobStatus, input_file: str = "in.wav") -> Job:
+    job = Job(id=job_id, input_file=input_file, output_dir="out", model_id=MODEL_ID)
+    job.status = status
+    return job
+
+
+def test_queue_row_actions(ctl: tuple[AppController, FakeQueue], tmp_path: Path) -> None:
+    controller, fq = ctl
+    src = _wav(tmp_path / "album" / "c.wav")
+    running = _job("run", JobStatus.PROCESSING)
+    fq.jobs = [running, _job("a", JobStatus.PENDING), _job("b", JobStatus.PENDING), _job("c", JobStatus.PENDING, src)]
+    fq.current_job = running
+
+    snap = controller.prioritize_job("c")
+    assert [j["id"] for j in snap["jobs"]] == ["run", "c", "a", "b"]
+    for bad in ("run", "missing"):
+        with pytest.raises(ControllerError):
+            _ = controller.prioritize_job(bad)
+
+    _ = controller.cancel_job("run")
+    assert fq.cancelled_current == 1
+    with pytest.raises(ControllerError) as exc:
+        _ = controller.cancel_job("a")
+    assert exc.value.code == "INVALID_JOB_STATE"
+
+    with patch.object(AppController, "open_path") as op:
+        controller.open_job_input("c")
+        controller.open_job_output("c")
+    assert [c.args[0] for c in op.call_args_list] == [src, "out"]
+    with pytest.raises(ControllerError) as exc:
+        controller.open_job_input("a")  # in.wav does not exist
+    assert exc.value.code == "NOT_FOUND"
+
+    with patch("app.ui_core.controller.subprocess.run") as run, patch.object(AppController, "open_path"):
+        controller.reveal_job_input("c")
+    if run.called:  # Windows: Explorer with the file selected
+        assert run.call_args.args[0] == ["explorer", f"/select,{Path(src)}"]
+
+    api = WebApi(controller)
+    assert api.prioritize_job("missing")["error"]["code"] == "UNKNOWN_JOB"
+
+
+def _register_local(controller: AppController) -> str:
+    from app.models.contracts import ModelSource
+    from app.models.manager import ModelMetadata
+
+    base = controller.model_manager.get_model_spec(MODEL_ID)
+    assert base is not None
+    raw = base.to_dict()
+    raw.update(id="local.edit-000011112222", revision="local-000011112222", name="Old", source=ModelSource.LOCAL.value)
+    spec = type(base).from_dict(raw)
+    controller.model_manager.specs[spec.id] = spec
+    controller.model_manager.models[spec.id] = ModelMetadata(
+        id=spec.id,
+        name="Old",
+        category="Custom / Local",
+        stems=["vocals"],
+        checkpoint="x.ckpt",
+        installed=True,
+        architecture=spec.architecture,
+        backend_id=spec.backend_id,
+        source=ModelSource.LOCAL.value,
+    )
+    return spec.id
+
+
+def test_update_local_model(ctl: tuple[AppController, FakeQueue]) -> None:
+    controller, _ = ctl
+    mid = _register_local(controller)
+    with patch.object(controller.model_manager, "update_local_model_details", return_value=True) as upd:
+        res = controller.update_local_model(mid, "  New   name ", " notes ")
+    assert upd.call_args.kwargs == {"display_name": "New name", "description": "notes"}
+    assert res["model_id"] == mid and "models" in res["catalog"]
+    with pytest.raises(ControllerError) as exc:
+        _ = controller.update_local_model(mid, "   ", "")
+    assert exc.value.code == "INVALID_NAME"
+    with patch.object(controller.model_manager, "update_local_model_details", return_value=False):
+        assert WebApi(controller).update_local_model(MODEL_ID, "X", "")["error"]["code"] == "INVALID_TARGET"
+
+
+def test_background_verify_progress_cancel_and_redownload(ctl: tuple[AppController, FakeQueue]) -> None:
+    import threading
+
+    from app.inference.artifacts import ArtifactError, IntegrityReport, IntegrityStatus
+
+    controller, fq = ctl
+    events: list[tuple[str, dict[str, Any]]] = []
+    done = threading.Event()
+
+    def _emit(kind: str, payload: dict[str, Any]) -> None:
+        events.append((kind, payload))
+        if kind == "verify" and payload["kind"] == "done":
+            done.set()
+
+    controller.set_emitter(_emit)
+    gate = threading.Event()
+    report = IntegrityReport(status=IntegrityStatus.CORRUPTED, location="managed", checks=())
+
+    def _fake_verify(_mid: str, *, progress_cb: Any = None, cancel_event: Any = None) -> IntegrityReport:
+        progress_cb("verifying", 0.5, "50%")
+        assert gate.wait(5)
+        if cancel_event.is_set():
+            raise ArtifactError("VERIFY_CANCELLED", "cancelled", recoverable=True)
+        progress_cb("verifying", 1.0, "100%")
+        return report
+
+    with patch.object(controller.model_manager, "verify_model_integrity", side_effect=_fake_verify):
+        api = WebApi(controller)
+        started = api.verify_model(MODEL_ID)
+        assert started == {"ok": True, "data": {"model_id": MODEL_ID}}
+        assert controller.verify_status() == {"model_id": MODEL_ID}
+        assert api.verify_model(MODEL_ID)["error"]["code"] == "BUSY"  # one check at a time
+        gate.set()
+        assert done.wait(5)
+        verify_events = [p for k, p in events if k == "verify"]
+        assert [p["kind"] for p in verify_events] == ["started", "progress", "progress", "done"]
+        result = verify_events[-1]["result"]
+        assert result["damaged"] is True and result["can_redownload"] is True
+        assert controller.verify_status() == {"model_id": None}
+
+        # cancel path
+        events.clear()
+        done.clear()
+        gate.clear()
+        _ = controller.start_verify(MODEL_ID)
+        controller.cancel_verify()
+        gate.set()
+        assert done.wait(5)
+        last = [p for k, p in events if k == "verify"][-1]
+        assert last.get("cancelled") is True and "result" not in last
+
+    # busy model cannot be verified
+    fq.jobs = [_job("p", JobStatus.PENDING)]
+    with pytest.raises(ControllerError) as exc:
+        _ = controller.start_verify(MODEL_ID)
+    assert exc.value.code == "BUSY"
+    with pytest.raises(ControllerError):
+        _ = controller.redownload_model(MODEL_ID)
+    fq.jobs = []
+
+    with (
+        patch.object(controller.model_manager, "delete_model_cache", return_value=0) as dele,
+        patch.object(controller.downloads, "enqueue", return_value=[MODEL_ID]) as enq,
+    ):
+        res = controller.redownload_model(MODEL_ID)
+    assert dele.called and enq.call_args.args[0] == [MODEL_ID] and res["model_id"] == MODEL_ID
+    controller.settings.offline_mode = True
+    with pytest.raises(ControllerError) as exc:
+        _ = controller.redownload_model(MODEL_ID)
+    assert exc.value.code == "OFFLINE"
+    controller.close()

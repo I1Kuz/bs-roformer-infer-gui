@@ -187,8 +187,11 @@ table.bench-tbl tr:hover td { background: rgba(255, 255, 255, 0.03); }
 
 /* Modals */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(14, 2, 4, 0.78); display: grid; place-items: center; z-index: 90; padding: 16px; }
-.modal-card { width: min(500px, 100%); max-height: 85vh; }
+.modal-card { width: min(560px, 100%); max-height: 85vh; }
 .modal-card .row input, .modal-card .row select { width: 62%; }
+.help-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+.help-tabs button.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent-2); }
+.help-pre { margin: 0; padding: 10px; border: 1px solid var(--line); background: var(--well); max-height: 48vh; overflow: auto; white-space: pre-wrap; font: 12px/1.45 var(--mono); color: var(--text); user-select: text; }
 
 /* Compact window 1024x680 tuning */
 @media (max-width: 1140px) {
@@ -201,3 +204,16 @@ table.bench-tbl tr:hover td { background: rgba(255, 255, 255, 0.03); }
   .pb { padding: 9px; }
   button, .btn { padding: 6px 9px; font-size: 11px; }
 }
+
+/* Popup menu */
+.menu { position: fixed; z-index: 95; min-width: 200px; padding: 4px 0; background: linear-gradient(180deg, var(--bg-2), var(--bg-1)); border: 1px solid var(--line-hi); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55); animation: toast-in 0.12s ease-out both; }
+.menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 7px 14px; font: 12px var(--mono); letter-spacing: 0.02em; text-transform: none; }
+.menu button:hover:not([disabled]), .menu button:focus-visible { background: rgba(63, 214, 207, 0.14); color: var(--accent-2); outline: none; }
+.menu button.danger:hover:not([disabled]) { color: var(--error); background: rgba(255, 122, 147, 0.1); }
+.menu-sep { height: 1px; margin: 4px 8px; background: var(--line); }
+table.q tr.ctx td { background: rgba(63, 214, 207, 0.1); }
+.verify-box { margin-top: 10px; padding: 8px; border: 1px solid var(--accent-dim); background: rgba(0, 0, 0, 0.2); }
+.verify-box .mini { margin-top: 0; }
+.modal-card textarea { width: 100%; min-height: 96px; resize: vertical; font: 13px var(--mono); color: var(--text); background: var(--well); border: 1px solid var(--line); padding: 6px 8px; user-select: text; }
+.modal-card textarea:focus { border-color: var(--accent); outline: none; }
+.report-pre { margin: 0; white-space: pre-wrap; font: 12px/1.5 var(--mono); user-select: text; max-height: 50vh; overflow: auto; }

@@ -33,7 +33,10 @@ echo Running PyInstaller (thin GUI bundle; ML packages live in external runtime)
     --paths src ^
     --add-data "resources;resources" ^
     --add-data "src\app;app" ^
-    --collect-data sv_ttk ^
+    --exclude-module tkinter ^
+    --exclude-module _tkinter ^
+    --exclude-module sv_ttk ^
+    --exclude-module pywinstyles ^
     --exclude-module torch ^
     --exclude-module torchaudio ^
     --exclude-module torchvision ^

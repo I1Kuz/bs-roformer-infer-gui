@@ -169,6 +169,69 @@ class WebApi:
     def cancel_download(self, model_id: str) -> dict[str, Any]:
         return _call(lambda: self._controller.cancel_download(model_id))
 
+    def verify_model(self, model_id: str) -> dict[str, Any]:
+        """Starts a background integrity check; results arrive as ``verify`` events."""
+        return _call(lambda: self._controller.start_verify(model_id))
+
+    def cancel_verify(self) -> dict[str, Any]:
+        return _call(self._controller.cancel_verify)
+
+    def verify_status(self) -> dict[str, Any]:
+        return _call(self._controller.verify_status)
+
+    def redownload_model(self, model_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.redownload_model(model_id))
+
+    def update_local_model(self, model_id: str, name: str, description: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.update_local_model(model_id, name, description))
+
+    def delete_model_cache(self, model_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.delete_model_cache(model_id))
+
+    def pick_weights_file(self) -> dict[str, Any]:
+        def _run() -> object:
+            picks = self._dialog("weights", multiple=False)
+            return self._controller.autofill_local_config(picks[0]) if picks else None
+
+        return _call(_run)
+
+    def pick_config_file(self) -> dict[str, Any]:
+        def _run() -> object:
+            picks = self._dialog("config", multiple=False)
+            return {"config_path": picks[0]} if picks else None
+
+        return _call(_run)
+
+    def match_local_config(self, architecture: str, weights_path: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.match_pymss_config(architecture, weights_path))
+
+    def import_local_model(
+        self,
+        name: str,
+        architecture: str,
+        weights_path: str,
+        config_path: str | None = None,
+        storage_policy: str = "copy",
+    ) -> dict[str, Any]:
+        return _call(
+            lambda: self._controller.import_local_model(
+                name=name,
+                architecture=architecture,
+                weights_path=weights_path,
+                config_path=config_path,
+                storage_policy=storage_policy,
+            )
+        )
+
+    def remove_local_model(self, model_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.remove_local_model(model_id))
+
+    def cleanup_storage(self, mode: str = "all") -> dict[str, Any]:
+        return _call(lambda: self._controller.cleanup_storage(mode))
+
+    def open_app_data(self) -> dict[str, Any]:
+        return _call(self._controller.open_app_data_dir)
+
     # --- queue -----------------------------------------------------------------------------------
 
     def add_paths(self, paths: list[str]) -> dict[str, Any]:
@@ -188,6 +251,21 @@ class WebApi:
 
     def remove_job(self, job_id: str) -> dict[str, Any]:
         return _call(lambda: self._controller.remove_job(job_id))
+
+    def prioritize_job(self, job_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.prioritize_job(job_id))
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.cancel_job(job_id))
+
+    def open_job_input(self, job_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.open_job_input(job_id))
+
+    def reveal_job_input(self, job_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.reveal_job_input(job_id))
+
+    def open_job_output(self, job_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.open_job_output(job_id))
 
     def open_path(self, path: str) -> dict[str, Any]:
         return _call(lambda: self._controller.open_path(path))
@@ -425,6 +503,20 @@ class WebApi:
                 webview.FileDialog.OPEN,
                 allow_multiple=False,
                 file_types=("Separation Manifest (manifest.json;*.json)", "All files (*.*)"),
+                **kwargs,
+            )
+        elif kind == "weights":
+            res = self._window.create_file_dialog(
+                webview.FileDialog.OPEN,
+                allow_multiple=False,
+                file_types=("Checkpoints (*.safetensors;*.ckpt;*.pth;*.pt;*.th)", "All files (*.*)"),
+                **kwargs,
+            )
+        elif kind == "config":
+            res = self._window.create_file_dialog(
+                webview.FileDialog.OPEN,
+                allow_multiple=False,
+                file_types=("YAML/JSON Config (*.yaml;*.yml;*.json)", "All files (*.*)"),
                 **kwargs,
             )
         else:

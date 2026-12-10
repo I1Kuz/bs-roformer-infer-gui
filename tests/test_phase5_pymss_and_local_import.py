@@ -528,55 +528,41 @@ def test_phase5_local_model_copy_e2e_worker_separation(tmp_path: Path, monkeypat
         qm.stop()
 
 
-@pytest.fixture(scope="module")
-def tk_root() -> Any:
-    import tkinter as tk
-
-    try:
-        root = tk.Tk()
-        root.withdraw()
-    except tk.TclError:
-        pytest.skip("No Tk display available for GUI dialog instantiation")
-        return None
-    yield root
-    with pytest.MonkeyPatch().context():
-        root.destroy()
-
-
-def test_phase5_model_selector_filter_search(
+def test_phase5_model_catalog_alias_and_search(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    tk_root: Any,
 ) -> None:
-    from app.gui.dialogs.model_selector import ModelSelectorDialog
+    from typing import cast
+    from unittest.mock import patch
+
+    from app.inference.queue_manager import QueueManager
+    from app.storage.settings import SettingsManager
+    from app.ui_core.controller import AppController
+    from tests.test_webui_controller import FakeQueue
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
-    mm = ModelManager(artifact_store=ArtifactStore(managed_root=tmp_path / "managed_models"))
-
-    dlg = ModelSelectorDialog(tk_root, mm, "BS-Roformer-SW")
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    with patch("app.storage.settings.get_settings_dir", return_value=settings_dir):
+        sm = SettingsManager()
+    sm.settings_file = settings_dir / "settings.json"
+    mm = ModelManager(
+        artifact_store=ArtifactStore(managed_root=tmp_path / "managed_models"),
+        local_store=LocalModelStore(models_root=tmp_path / "local_models"),
+    )
+    ctl = AppController(settings_manager=sm, model_manager=mm, queue_manager=cast(QueueManager, cast(object, FakeQueue())))
     try:
         resolved_sw = mm.resolve_model_id("BS-Roformer-SW")
         assert resolved_sw != "BS-Roformer-SW"
-        assert resolved_sw in dlg.tree.selection()
+        catalog = ctl.list_models()["models"]
 
-        # Filter by category
-        dlg.category_var.set("De-Reverb / Echo")
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
-        children_dereverb = dlg.tree.get_children()
-        assert children_dereverb
-        for mid in children_dereverb:
-            m: ModelMetadata | None = mm.get_model(mid)
-            assert m is not None and m.category == "De-Reverb / Echo"
+        dereverb = [m for m in catalog if m["category"] == "De-Reverb / Echo"]
+        assert dereverb
 
-        # Search across all categories
-        dlg.category_var.set("All")
-        dlg.search_var.set("scnet")
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
-        children_scnet = dlg.tree.get_children()
-        assert children_scnet
-        assert any((mm.get_model(cid) is not None and mm.get_model(cid).architecture == "scnet") for cid in children_scnet)  # type: ignore[union-attr]
+        scnet_matches = [m for m in catalog if "scnet" in f"{m['name']} {m['id']} {m['architecture']}".lower()]
+        assert any(m["architecture"] == "scnet" for m in scnet_matches)
     finally:
-        dlg.destroy()
+        ctl.close()
 
 
 def test_audit_vr_all_29_catalog_stems_and_space_hyphen_normalization(tmp_path: Path) -> None:
@@ -800,61 +786,55 @@ def test_audit_local_vr_validation_and_cache_collision_isolation(tmp_path: Path)
     assert not copy_cache_dir.exists()
 
 
-def test_audit_gui_cancel_after_import_and_remove_local(
+def test_audit_controller_import_preserves_selection_and_remove_local(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    tk_root: Any,
 ) -> None:
-    """Cancelling ModelSelectorDialog after local import preserves original model; local models can be removed via dialog."""
-    from tkinter import messagebox
+    """Importing a local model keeps the previously selected model active; removing local falls back cleanly."""
+    from typing import cast
+    from unittest.mock import patch
 
-    from app.gui.dialogs.model_selector import LocalModelImportDialog, ModelSelectorDialog
+    from app.inference.queue_manager import QueueManager
+    from app.storage.settings import SettingsManager
+    from app.ui_core.controller import AppController
+    from tests.test_webui_controller import FakeQueue
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    with patch("app.storage.settings.get_settings_dir", return_value=settings_dir):
+        sm = SettingsManager()
+    sm.settings_file = settings_dir / "settings.json"
     art_store = ArtifactStore(managed_root=tmp_path / "managed_models")
     local_store = LocalModelStore(models_root=tmp_path / "models_root")
     mm = ModelManager(artifact_store=art_store, local_store=local_store)
+    sm.settings.selected_model = "demucs.htdemucs"
+    ctl = AppController(settings_manager=sm, model_manager=mm, queue_manager=cast(QueueManager, cast(object, FakeQueue())))
 
     w_path, c_path = _build_tiny_pymss_assets(tmp_path / "gui_src", "mel_band_roformer")
-
-    initial_model = "demucs.htdemucs"
-    dlg = ModelSelectorDialog(tk_root, mm, initial_model)
     try:
-        assert "Custom / Local" not in list(dlg.cat_combo["values"])
+        assert not any(m["source"] == "local" for m in ctl.list_models()["models"])
 
-        # Pre-import through LocalModelImportDialog flow and simulate dialog returning imported_model_id
-        imported_spec = mm.import_local_model(
-            name="GUI Cancel Test",
+        res = ctl.import_local_model(
+            name="Local Preserve Test",
             architecture="mel_band_roformer",
-            weights_path=w_path,
-            config_path=c_path,
+            weights_path=str(w_path),
+            config_path=str(c_path),
             storage_policy="copy",
         )
+        local_id = res["model_id"]
+        assert any(m["id"] == local_id and m["source"] == "local" for m in res["catalog"]["models"])
+        # Importing does NOT hijack the active selected model
+        assert sm.settings.selected_model == "demucs.htdemucs"
 
-        class _FakeImportDlg:
-            imported_model_id = imported_spec.id
-
-        monkeypatch.setattr(dlg, "wait_window", lambda _child: None)
-        monkeypatch.setattr(
-            LocalModelImportDialog,
-            "__new__",
-            classmethod(lambda cls, *_a, **_kw: _FakeImportDlg()),
-        )
-        dlg._on_import_local()  # pyright: ignore[reportPrivateUsage]
-
-        assert "Custom / Local" in list(dlg.cat_combo["values"])
-        assert imported_spec.id in dlg.tree.selection()
-        # Cancel without clicking Select -> selected_model_id MUST stay initial_model!
-        assert dlg.selected_model_id == initial_model
-
-        # Remove local model via dialog button flow
-        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_kw: True)
-        dlg._on_remove_local()  # pyright: ignore[reportPrivateUsage]
-        assert mm.get_model(imported_spec.id) is None
-        assert "Custom / Local" not in list(dlg.cat_combo["values"])
-        assert dlg.active_model_removed is False
+        # If the local model WAS selected and is then removed, active model falls back cleanly
+        _ = ctl.select_model(local_id)
+        rem = ctl.remove_local_model(local_id)
+        assert mm.get_model(local_id) is None
+        assert not any(m["id"] == local_id for m in rem["catalog"]["models"])
+        assert sm.settings.selected_model != local_id
     finally:
-        dlg.destroy()
+        ctl.close()
 
 
 def test_legacy_renamed_artifact_sha_discovery(tmp_path: Path) -> None:
@@ -1409,16 +1389,19 @@ def test_hub_model_manager_download_delete_and_device_compat(tmp_path: Path) -> 
     assert info_after.device_compatibility == DeviceCompatibility.COMPATIBLE
 
 
-def test_hub_gui_dialog_details_filter_download_and_delete(
+def test_hub_controller_details_download_verify_and_delete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    tk_root: Any,
 ) -> None:
-    """ModelSelectorDialog Hub renders details, downloads via worker thread, filters Only Installed, and deletes cache."""
+    """AppController Hub exposes model details, downloads via DownloadQueue, verifies integrity, and deletes cache."""
     import time
-    from tkinter import messagebox
+    from typing import cast
+    from unittest.mock import patch
 
-    from app.gui.dialogs.model_selector import ModelSelectorDialog
+    from app.inference.queue_manager import QueueManager
+    from app.storage.settings import SettingsManager
+    from app.ui_core.controller import AppController
+    from tests.test_webui_controller import FakeQueue
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
     w_bytes = b"gui-hub-weights-bytes-" * 64
@@ -1475,50 +1458,40 @@ def test_hub_gui_dialog_details_filter_download_and_delete(
         source=hub_spec.source.value,
     )
 
-    changed_calls = 0
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    with patch("app.storage.settings.get_settings_dir", return_value=settings_dir):
+        sm = SettingsManager()
+    sm.settings_file = settings_dir / "settings.json"
+    sm.settings.selected_model = hub_spec.id
 
-    def _on_changed() -> None:
-        nonlocal changed_calls
-        changed_calls += 1
-
-    dlg = ModelSelectorDialog(
-        tk_root,
-        mm,
-        hub_spec.id,
-        cuda_available=True,
-        vram_gb=8.0,
-        on_models_changed=_on_changed,
+    emitted: list[str] = []
+    ctl = AppController(
+        settings_manager=sm,
+        model_manager=mm,
+        queue_manager=cast(QueueManager, cast(object, FakeQueue())),
+        emit=lambda kind, _payload: emitted.append(kind),
     )
     try:
-        assert "GUI Hub Model" in dlg.detail_title_var.get()
-        assert "CUDA" in dlg.detail_device_var.get()
-        assert str(dlg.btn_download["state"]) == "normal"
-        assert str(dlg.btn_delete_cache["state"]) == "disabled"
+        item_before = next(m for m in ctl.list_models()["models"] if m["id"] == hub_spec.id)
+        assert item_before["installed"] is False and item_before["can_delete"] is False
 
-        dlg._on_download()  # pyright: ignore[reportPrivateUsage]
+        _ = ctl.download_models([hub_spec.id])
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and dlg._downloading_model_id is not None:  # pyright: ignore[reportPrivateUsage]
-            tk_root.update()
+        while time.monotonic() < deadline and (ctl.downloads.active is not None or ctl.downloads.pending()):
             time.sleep(0.02)
-        tk_root.update()
 
         assert mm.models[hub_spec.id].installed is True
-        assert str(dlg.btn_delete_cache["state"]) == "normal"
-        assert changed_calls >= 1
+        assert any(k == "download" for k in emitted)
 
-        # Filter to Installed only -> Hub item stays visible
-        dlg.only_installed_var.set(True)
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
-        assert dlg.tree.exists(hub_spec.id)
+        ver = ctl.verify_model(hub_spec.id)
+        assert ver["ok"] is True and ver["status"] == "ok"
 
-        # Delete cached weights via dialog flow
-        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_kw: True)
-        dlg._on_delete_cache()  # pyright: ignore[reportPrivateUsage]
-        tk_root.update()
+        deleted = ctl.delete_model_cache(hub_spec.id)
+        assert deleted["model_id"] == hub_spec.id
         assert mm.models[hub_spec.id].installed is False
-        assert not dlg.tree.exists(hub_spec.id)  # Filtered out by Only Installed after deletion
     finally:
-        dlg.destroy()
+        ctl.close()
 
 
 def test_pymss_non_power_of_two_nfft_precision_policy(tmp_path: Path) -> None:

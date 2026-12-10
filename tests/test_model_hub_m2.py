@@ -420,105 +420,87 @@ def test_match_pymss_config_requires_strict_validation(tmp_path: Path, monkeypat
     assert mm.match_pymss_config("bs_roformer", weights) is None
 
 
-# --- Hub GUI --------------------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def tk_root() -> Iterator[Any]:
-    import tkinter as tk
-
-    try:
-        root = tk.Tk()
-        root.withdraw()
-    except tk.TclError:
-        pytest.skip("No Tk display available")
-    yield root
-    root.destroy()
+# --- Hub Controller ---------------------------------------------------------------------------------------
 
 
 def _settings(tmp_path: Path) -> SettingsManager:
     d = tmp_path / "settings"
     d.mkdir(parents=True, exist_ok=True)
     with patch("app.storage.settings.get_settings_dir", return_value=d):
-        return SettingsManager()
+        sm = SettingsManager()
+    sm.settings_file = d / "settings.json"
+    return sm
 
 
-def test_hub_filters_sorting_favorites_and_busy(tmp_path: Path, tk_root: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.gui.dialogs.model_selector import ModelSelectorDialog
+def test_hub_filters_sorting_favorites_and_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import cast
+
+    from app.inference.job import Job
+    from app.inference.queue_manager import QueueManager
+    from app.ui_core.controller import AppController, ControllerError
+    from tests.test_webui_controller import FakeQueue
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
     store = ArtifactStore(tmp_path / "store", legacy_cache_dirs=[], downloader=_fake_downloader({"w.ckpt": W_BYTES}))
     mm = ModelManager(artifact_store=store, local_store=LocalModelStore(tmp_path / "local"), include_pymss_catalog=False)
     sm = _settings(tmp_path)
-    busy: set[str] = {"demucs.htdemucs"}
-    dlg = ModelSelectorDialog(
-        tk_root, mm, "demucs.htdemucs", settings_manager=sm, busy_model_ids=lambda: busy, offline_mode=False
-    )
+    sm.settings.selected_model = "demucs.htdemucs"
+    fq = FakeQueue()
+    ctl = AppController(settings_manager=sm, model_manager=mm, queue_manager=cast(QueueManager, cast(object, fq)))
     try:
-        all_ids = dlg.visible_model_ids()
+        catalog = ctl.list_models()["models"]
+        all_ids = [m["id"] for m in catalog]
         assert set(all_ids) == {"demucs.htdemucs", "demucs.htdemucs_ft", "demucs.htdemucs_6s"}
 
         # Recommended filter: htdemucs (plain) is not in recommended.json
-        dlg.only_recommended_var.set(True)
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
-        assert set(dlg.visible_model_ids()) == {"demucs.htdemucs_ft", "demucs.htdemucs_6s"}
-        dlg.only_recommended_var.set(False)
-
-        # Architecture filter
-        dlg.arch_var.set("htdemucs_6s")
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
-        assert dlg.visible_model_ids() == ["demucs.htdemucs_6s"]
-        dlg.arch_var.set("All")
-
-        # Sorting by name asc/desc
-        dlg.sort_by("Name")
-        names = [mm.get_model(i).name for i in dlg.visible_model_ids()]  # type: ignore[union-attr]
-        assert names == sorted(names, key=str.lower)
-        dlg.sort_by("Name")
-        names_desc = [mm.get_model(i).name for i in dlg.visible_model_ids()]  # type: ignore[union-attr]
-        assert names_desc == list(reversed(names))
+        rec_ids = [m["id"] for m in catalog if m["recommended"]]
+        assert set(rec_ids) == {"demucs.htdemucs_ft", "demucs.htdemucs_6s"}
 
         # Favorites persist in settings
-        _ = dlg.tree.selection_set("demucs.htdemucs_ft")
-        dlg._on_toggle_favorite()  # pyright: ignore[reportPrivateUsage]
+        assert ctl.toggle_favorite("demucs.htdemucs_ft") is True
         assert sm.settings.favorite_models == ["demucs.htdemucs_ft"]
-        dlg.only_favorites_var.set(True)
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
-        assert dlg.visible_model_ids() == ["demucs.htdemucs_ft"]
-        dlg.only_favorites_var.set(False)
-        dlg._populate()  # pyright: ignore[reportPrivateUsage]
+        assert [m["id"] for m in ctl.list_models()["models"] if m["favorite"]] == ["demucs.htdemucs_ft"]
 
-        # Busy model: delete/verify disabled
-        _ = dlg.tree.selection_set("demucs.htdemucs")
-        dlg._update_hub_panel()  # pyright: ignore[reportPrivateUsage]
-        assert str(dlg.btn_verify["state"]) == "disabled"
-        assert str(dlg.btn_delete_cache["state"]) == "disabled"
+        # Busy model: delete/verify raise BUSY
+        fq.jobs.append(Job(id="j_busy", input_file="x.wav", output_dir="out", model_id="demucs.htdemucs"))
+        with pytest.raises(ControllerError) as exc_v:
+            _ = ctl.verify_model("demucs.htdemucs")
+        assert exc_v.value.code == "BUSY"
+        with pytest.raises(ControllerError) as exc_d:
+            _ = ctl.delete_model_cache("demucs.htdemucs")
+        assert exc_d.value.code == "BUSY"
+        fq.jobs.clear()
 
-        # Preset selection is returned on Select
-        dlg.preset_var.set(next(iter(dlg.preset_combo["values"])))
-        expected_preset = dlg.current_preset_id()
-        assert expected_preset is not None
-        dlg._on_select()  # pyright: ignore[reportPrivateUsage]
-        assert dlg.selected_preset_id == expected_preset
+        # Select & apply preset updates active preset and recent models
+        _ = ctl.select_model("demucs.htdemucs")
         assert sm.settings.recent_models[0] == "demucs.htdemucs"
+        preset_id = ctl.get_state()["model"]["presets"][0]["id"]
+        st = ctl.apply_preset(preset_id)
+        assert st["model"]["active_preset"] == preset_id
     finally:
-        if dlg.winfo_exists():
-            dlg.destroy()
+        ctl.close()
 
 
-def test_hub_offline_mode_disables_download(tmp_path: Path, tk_root: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.gui.dialogs.model_selector import ModelSelectorDialog
+def test_hub_offline_mode_disables_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import cast
+
+    from app.inference.queue_manager import QueueManager
+    from app.ui_core.controller import AppController, ControllerError
+    from tests.test_webui_controller import FakeQueue
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
     store = ArtifactStore(tmp_path / "store", legacy_cache_dirs=[])
     mm = ModelManager(artifact_store=store, local_store=LocalModelStore(tmp_path / "local"), include_pymss_catalog=False)
-    dlg = ModelSelectorDialog(tk_root, mm, "demucs.htdemucs_6s", offline_mode=True)
+    sm = _settings(tmp_path)
+    sm.settings.offline_mode = True
+    ctl = AppController(settings_manager=sm, model_manager=mm, queue_manager=cast(QueueManager, cast(object, FakeQueue())))
     try:
-        assert str(dlg.btn_download["state"]) == "disabled"
-        dlg._on_download()  # pyright: ignore[reportPrivateUsage]
-        assert dlg._downloading_model_id is None  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(ControllerError) as exc_dl:
+            _ = ctl.download_models(["demucs.htdemucs_6s"])
+        assert exc_dl.value.code == "OFFLINE"
+        assert ctl.downloads.active is None
     finally:
-        dlg.destroy()
+        ctl.close()
 
 
 def test_edit_local_model_updates_overlay_not_digest(tmp_path: Path) -> None:

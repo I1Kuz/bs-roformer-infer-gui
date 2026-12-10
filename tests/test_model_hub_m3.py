@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +10,6 @@ import pytest
 import soundfile as sf
 
 from app.core.validation import ContractValidationError
-from app.gui.widgets.model_params_panel import (
-    ModelParamsPanel,
-    compact_overrides,
-    extra_param_keys,
-    resolve_export_selection,
-)
 from app.inference.adapters import RawSeparationOutput
 from app.inference.audio_pipeline import AudioPipeline
 from app.inference.contracts import (
@@ -37,6 +30,11 @@ from app.inference.options import RoFormerOptions, allowed_precisions, coerce_pr
 from app.inference.protocol import AudioExportFormat
 from app.models.catalog import load_builtin_catalog
 from app.models.contracts import DerivedOutputSpec, ModelSpec
+from app.ui_core.params import (
+    compact_overrides,
+    extra_param_keys,
+    resolve_export_selection,
+)
 from tests.test_phase3_adapter_and_pipeline import _DeterministicMockAdapter, _make_roformer_spec
 
 
@@ -259,64 +257,55 @@ def test_overrides_compaction_and_export_selection_helpers() -> None:
     assert resolve_export_selection(two, [], []) == (None, ())
 
 
-# --- GUI panel -------------------------------------------------------------------------------------
+# --- UI controller params & export selection -------------------------------------------------------
 
 
-@pytest.fixture
-def tk_root() -> Iterator[Any]:
-    import tkinter as tk
+def test_params_panel_edit_validate_preset_and_export(tmp_path: Path) -> None:
+    from typing import cast
+    from unittest.mock import patch
 
-    try:
-        root = tk.Tk()
-        root.withdraw()
-    except tk.TclError:
-        pytest.skip("No Tk display available")
-    yield root
-    root.destroy()
+    from app.inference.artifacts import ArtifactStore
+    from app.inference.queue_manager import QueueManager
+    from app.models.local_store import LocalModelStore
+    from app.models.manager import ModelManager
+    from app.storage.settings import SettingsManager
+    from app.ui_core.controller import AppController, ControllerError
+    from tests.test_webui_controller import FakeQueue
 
-
-def test_params_panel_edit_validate_preset_and_export(tk_root: Any) -> None:
-    import tkinter as tk
-
-    events: list[str] = []
-    presets_chosen: list[str] = []
-    panel = ModelParamsPanel(
-        tk_root,
-        on_values_changed=lambda: events.append("values"),
-        on_preset_selected=lambda p: presets_chosen.append(p.id),
-        on_reset=lambda: events.append("reset"),
-        on_export_changed=lambda: events.append("export"),
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    with patch("app.storage.settings.get_settings_dir", return_value=settings_dir):
+        sm = SettingsManager()
+    sm.settings_file = settings_dir / "settings.json"
+    mm = ModelManager(
+        artifact_store=ArtifactStore(tmp_path / "store", legacy_cache_dirs=[]),
+        local_store=LocalModelStore(tmp_path / "local"),
+        include_pymss_catalog=False,
     )
-    spec = _demucs_spec()
-    defaults: dict[str, Any] = {k: f.default for k, f in spec.parameter_schema.items()}
-    panel.set_model(spec, defaults, export_stems=("vocals", "drums"), derived_outputs=None)
+    sm.settings.selected_model = "demucs.htdemucs"
+    ctl = AppController(settings_manager=sm, model_manager=mm, queue_manager=cast(QueueManager, cast(object, FakeQueue())))
+    try:
+        st = ctl.set_param("shifts", 4)
+        shifts_row = next(p for p in st["model"]["params"] if p["key"] == "shifts")
+        assert shifts_row["value"] == 4
 
-    shifts_var = panel._vars["shifts"]  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(shifts_var, tk.StringVar)
-    shifts_var.set("4")
-    panel._commit("shifts")  # pyright: ignore[reportPrivateUsage]
-    assert panel.values()["shifts"] == 4 and events == ["values"]
+        with pytest.raises(ControllerError) as exc_bad:
+            _ = ctl.set_param("shifts", "abc")
+        assert exc_bad.value.code == "INVALID_PARAM"
+        assert next(p for p in ctl.get_state()["model"]["params"] if p["key"] == "shifts")["value"] == 4
 
-    shifts_var.set("abc")
-    panel._commit("shifts")  # pyright: ignore[reportPrivateUsage]
-    assert shifts_var.get() == "4" and panel.status_var.get()
-    assert events == ["values"]
+        st2 = ctl.set_param("shifts", 2)
+        assert next(p for p in st2["model"]["params"] if p["key"] == "shifts")["value"] == 2
+        assert st2["model"]["active_preset"] is None
 
-    panel.set_values({"shifts": 2})
-    assert shifts_var.get() == "2" and events == ["values"]
+        first_preset = st2["model"]["presets"][0]["id"]
+        st3 = ctl.apply_preset(first_preset)
+        assert st3["model"]["active_preset"] == first_preset
 
-    panel.preset_var.set(spec.presets[0].label)
-    panel._preset_chosen()  # pyright: ignore[reportPrivateUsage]
-    assert presets_chosen == [spec.presets[0].id]
-    panel.set_preset_indicator(None)
-    assert panel.preset_var.get() == "Custom"
-
-    stems, derived = panel.export_selection()
-    assert stems == ["drums", "vocals"] and derived == []
-    for var in panel._stem_vars.values():  # pyright: ignore[reportPrivateUsage]
-        var.set(False)
-    panel._export_toggled()  # pyright: ignore[reportPrivateUsage]
-    stems_after, _ = panel.export_selection()
-    assert len(stems_after) == 1  # cannot deselect everything
-    assert events[-1] == "export"
-    panel.destroy()
+        st4 = ctl.set_export(["drums", "vocals"], [])
+        assert st4["model"]["export_stems"] == ["drums", "vocals"]
+        with pytest.raises(ControllerError) as exc_empty:
+            _ = ctl.set_export([], [])
+        assert exc_empty.value.code == "EMPTY_EXPORT"
+    finally:
+        ctl.close()

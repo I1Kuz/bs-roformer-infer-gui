@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import contextlib
 import os
+import subprocess
 import sys
 import threading
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, final
@@ -18,9 +20,11 @@ from typing import Any, final
 from app.audio.scanner import SUPPORTED_EXTENSIONS, scan_audio_files
 from app.audio_engine.client import AudioPlayerClient
 from app.core.hardware import HardwareDetector
-from app.core.i18n import LANGUAGE_DISPLAY_NAMES, get_translations, set_current_language
+from app.core.i18n import LANGUAGE_DISPLAY_NAMES, ModelDialogTranslations, get_translations, set_current_language
 from app.core.logging import get_logger
+from app.core.paths import get_app_data_dir
 from app.core.validation import ContractValidationError
+from app.inference.artifacts import ArtifactError, IntegrityReport, IntegrityStatus
 from app.inference.contracts import (
     ArtifactPolicy,
     ClippingPolicy,
@@ -41,9 +45,10 @@ from app.inference.options import allowed_precisions, coerce_precision
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.inference.queue_manager import QueueManager
 from app.models.benchmarks import BenchmarkStore
-from app.models.contracts import ModelSpec
+from app.models.contracts import ModelSource, ModelSpec
 from app.models.download_queue import DownloadEvent, DownloadQueue
-from app.models.manager import ModelManager
+from app.models.local_store import LocalImportError, LocalStoragePolicy, find_sibling_config
+from app.models.manager import ModelManager, ModelMetadata
 from app.storage.settings import MIRROR_SETTING_CHOICES, PRECISION_CHOICES, SettingsManager
 from app.ui_core.bench import BenchController
 from app.ui_core.errors import ControllerError, Emit
@@ -52,6 +57,33 @@ from app.ui_core.mixer import MixerController
 from app.ui_core.params import compact_overrides, extra_param_keys, format_value, resolve_export_selection
 
 logger = get_logger(__name__)
+
+LOCAL_ARCHITECTURES: tuple[str, ...] = (
+    "mel_band_roformer",
+    "bs_roformer",
+    "mdx23c",
+    "scnet",
+    "bandit_v2",
+    "bandit",
+    "vr",
+)
+
+
+def _format_integrity_report(mt: ModelDialogTranslations, name: str, report: IntegrityReport) -> str:
+    details = "\n".join(
+        f"• {c.filename} [{c.role}]: {c.status}" + (f" — {c.detail}" if c.detail else "")
+        for c in report.checks
+        if c.status != "ok"
+    )
+    if report.status == IntegrityStatus.OK:
+        return mt.verify_ok_fmt.format(name=name)
+    if report.status == IntegrityStatus.UNVERIFIABLE:
+        return mt.verify_unverifiable_fmt.format(name=name, details=details)
+    if report.status == IntegrityStatus.CORRUPTED:
+        return mt.verify_corrupted_fmt.format(name=name, details=details)
+    if report.status == IntegrityStatus.PARTIAL:
+        return mt.verify_partial_fmt.format(name=name, details=details)
+    return mt.verify_missing_fmt.format(name=name)
 
 # Settings the UI may change directly, with their validators.
 _ENUM_SETTINGS: dict[str, tuple[str, ...]] = {
@@ -123,6 +155,9 @@ class AppController:
         self.worker_state: str = "starting"  # starting | online | offline
         self.boot_message: str = ""
         self._closed: bool = False
+        self._verify_lock: threading.Lock = threading.Lock()
+        self._verify_cancel: threading.Event | None = None
+        self._verify_model_id: str | None = None
         self.mixer: MixerController = MixerController(
             settings_manager=self.settings_manager,
             model_manager=self.model_manager,
@@ -227,6 +262,7 @@ class AppController:
             if self._closed:
                 return
             self._closed = True
+        self.cancel_verify()
         self.bench.close()
         self.lab.close()
         self.mixer.close()
@@ -571,15 +607,260 @@ class AppController:
                     "installed": m.installed,
                     "size_mb": round(m.size_bytes / 1_048_576) if m.size_bytes else 0,
                     "source": m.source,
+                    "storage_location": m.storage_location,
+                    "managed_mb": round(m.managed_bytes / 1_048_576, 1) if m.managed_bytes else 0,
+                    "can_delete": bool(m.source != ModelSource.LOCAL and m.managed_bytes > 0),
                     "favorite": m.id in favorites,
                     "recommended": list(m.recommended_tags),
                     "vram_gb": m.estimated_min_vram_gb,
                     "author": m.author,
                     "notes": m.notes,
+                    "description": m.description,
                     "download": dl,
                 }
             )
-        return {"models": items, "selected": self.settings.selected_model}
+        return {
+            "models": items,
+            "selected": self.settings.selected_model,
+            "cache_mb": round(self.model_manager.get_managed_cache_bytes() / 1_048_576, 1),
+            "local_architectures": list(LOCAL_ARCHITECTURES),
+        }
+
+    def _busy_model_ids(self) -> set[str]:
+        busy = {j.model_id for j in self.queue_manager.jobs if j.status in (JobStatus.PROCESSING, JobStatus.PENDING)}
+        if self.downloads.active:
+            busy.add(self.downloads.active)
+        busy.update(self.downloads.pending())
+        return busy
+
+    def _verify_target(self, model_id: str) -> ModelMetadata:
+        meta = self.model_manager.get_model(model_id)
+        if meta is None:
+            raise ControllerError("UNKNOWN_MODEL", f"Unknown model id: {model_id!r}")
+        if meta.id in self._busy_model_ids():
+            raise ControllerError("BUSY", f"Model {meta.name} is currently downloading or queued")
+        return meta
+
+    def verify_model(
+        self,
+        model_id: str,
+        *,
+        progress_cb: Callable[[str, float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Blocking integrity check (full SHA-256); the UI uses ``start_verify`` instead."""
+        meta = self._verify_target(model_id)
+        try:
+            report = self.model_manager.verify_model_integrity(meta.id, progress_cb=progress_cb, cancel_event=cancel_event)
+        except ArtifactError as exc:
+            raise ControllerError(exc.code, exc.message) from exc
+        mt = get_translations().model_dialog
+        message = _format_integrity_report(mt, meta.name, report)
+        damaged = report.status in (IntegrityStatus.CORRUPTED, IntegrityStatus.PARTIAL)
+        spec = self.model_manager.get_model_spec(meta.id)
+        can_redownload = bool(
+            damaged
+            and spec is not None
+            and spec.source != ModelSource.LOCAL
+            and report.location == "managed"
+            and not self.settings.offline_mode
+        )
+        self._emit("state", self.get_state())
+        return {
+            "model_id": meta.id,
+            "status": report.status.value,
+            "ok": report.status in (IntegrityStatus.OK, IntegrityStatus.UNVERIFIABLE),
+            "damaged": damaged,
+            "can_redownload": can_redownload,
+            "message": message,
+            "catalog": self.list_models(),
+        }
+
+    def verify_status(self) -> dict[str, Any]:
+        return {"model_id": self._verify_model_id}
+
+    def start_verify(self, model_id: str) -> dict[str, Any]:
+        """Starts a background integrity check; progress and the result arrive as ``verify`` events."""
+        with self._verify_lock:
+            if self._verify_model_id is not None:
+                raise ControllerError("BUSY", "Another integrity check is already running")
+            meta = self._verify_target(model_id)
+            cancel = threading.Event()
+            self._verify_cancel = cancel
+            self._verify_model_id = meta.id
+        last_emit = [0.0]
+
+        def _progress(_stage: str, pct: float, detail: str) -> None:
+            now = time.monotonic()
+            if now - last_emit[0] < 0.1 and pct < 1.0:
+                return
+            last_emit[0] = now
+            self._emit(
+                "verify",
+                {"kind": "progress", "model_id": meta.id, "fraction": round(max(0.0, min(1.0, pct)), 4), "detail": detail},
+            )
+
+        def _run() -> None:
+            payload: dict[str, Any] = {"kind": "done", "model_id": meta.id, "name": meta.name}
+            try:
+                payload["result"] = self.verify_model(meta.id, progress_cb=_progress, cancel_event=cancel)
+            except ControllerError as exc:
+                if exc.code == "VERIFY_CANCELLED":
+                    payload["cancelled"] = True
+                    payload["message"] = get_translations().model_dialog.verify_cancelled
+                else:
+                    payload["error"] = exc.message
+            except Exception as exc:
+                logger.exception("Integrity check failed")
+                payload["error"] = str(exc) or exc.__class__.__name__
+            finally:
+                with self._verify_lock:
+                    self._verify_cancel = None
+                    self._verify_model_id = None
+            self._emit("verify", payload)
+
+        self._emit("verify", {"kind": "started", "model_id": meta.id, "fraction": 0.0, "detail": ""})
+        threading.Thread(target=_run, name="webui-verify", daemon=True).start()
+        return {"model_id": meta.id}
+
+    def cancel_verify(self) -> None:
+        with self._verify_lock:
+            if self._verify_cancel is not None:
+                self._verify_cancel.set()
+
+    def redownload_model(self, model_id: str) -> dict[str, Any]:
+        """Deletes damaged managed files and queues the model for download again."""
+        info = self.model_manager.get_model_hub_info(model_id)
+        if info is None:
+            raise ControllerError("UNKNOWN_MODEL", f"Unknown model id: {model_id!r}")
+        if info.spec.source == ModelSource.LOCAL:
+            raise ControllerError("INVALID_TARGET", "Local models cannot be downloaded again")
+        if self.settings.offline_mode:
+            raise ControllerError("OFFLINE", get_translations().model_dialog.status_offline_no_download)
+        if info.spec.id in self._busy_model_ids() or self._verify_model_id == info.spec.id:
+            raise ControllerError("BUSY", f"Model {info.metadata.name} is currently downloading or queued")
+        try:
+            _ = self.model_manager.delete_model_cache(info.spec.id)
+            _ = self.downloads.enqueue([info.spec.id])
+        except ArtifactError as exc:
+            raise ControllerError(exc.code, exc.message) from exc
+        self._emit("state", self.get_state())
+        return {"model_id": info.spec.id, "catalog": self.list_models()}
+
+    def update_local_model(self, model_id: str, name: str, description: str) -> dict[str, Any]:
+        """Renames / re-describes a local model (overlay only; spec_digest and cached outputs stay valid)."""
+        clean_name = " ".join(str(name).split())
+        if not clean_name:
+            raise ControllerError("INVALID_NAME", get_translations().web.err_name_required)
+        if len(clean_name) > 120:
+            raise ControllerError("INVALID_NAME", "Name is too long (max 120 characters)")
+        clean_desc = str(description).strip()[:2000]
+        resolved = self.model_manager.resolve_model_id(model_id)
+        if not self.model_manager.update_local_model_details(resolved, display_name=clean_name, description=clean_desc):
+            raise ControllerError("INVALID_TARGET", f"Not an editable local model: {model_id!r}")
+        self._emit("state", self.get_state())
+        return {"model_id": resolved, "catalog": self.list_models()}
+
+    def delete_model_cache(self, model_id: str) -> dict[str, Any]:
+        info = self.model_manager.get_model_hub_info(model_id)
+        if info is None:
+            raise ControllerError("UNKNOWN_MODEL", f"Unknown model id: {model_id!r}")
+        if info.spec.id in self._busy_model_ids():
+            raise ControllerError("BUSY", f"Model {info.metadata.name} is currently downloading or queued")
+        if info.spec.source == ModelSource.LOCAL or info.managed_bytes <= 0:
+            raise ControllerError("INVALID_TARGET", "No managed cache to delete for this model")
+        freed = self.model_manager.delete_model_cache(info.spec.id)
+        self._emit("state", self.get_state())
+        return {
+            "model_id": info.spec.id,
+            "freed_mb": round(freed / 1_048_576, 1),
+            "catalog": self.list_models(),
+        }
+
+    def autofill_local_config(self, weights_path: str) -> dict[str, Any]:
+        raw = str(weights_path).strip()
+        p = Path(raw)
+        if not raw or not p.is_file():
+            raise ControllerError("FILE_NOT_FOUND", f"Weights file not found: {raw}")
+        sib = find_sibling_config(p)
+        return {
+            "weights_path": str(p),
+            "suggested_name": p.stem,
+            "config_path": str(sib) if sib is not None else "",
+        }
+
+    def match_pymss_config(self, architecture: str, weights_path: str) -> dict[str, Any]:
+        if self.settings.offline_mode:
+            raise ControllerError("OFFLINE", get_translations().local_import.match_offline)
+        raw = str(weights_path).strip()
+        if not raw or not Path(raw).is_file():
+            raise ControllerError("FILE_NOT_FOUND", get_translations().local_import.match_need_weights)
+        match = self.model_manager.match_pymss_config(architecture.strip(), Path(raw))
+        return {
+            "matched": match is not None,
+            "config_path": str(match.config_path) if match is not None else "",
+            "source_model_name": match.source_model_name if match is not None else "",
+        }
+
+    def import_local_model(
+        self,
+        *,
+        name: str,
+        architecture: str,
+        weights_path: str,
+        config_path: str | None = None,
+        storage_policy: str = "copy",
+    ) -> dict[str, Any]:
+        w_raw = str(weights_path).strip()
+        if not w_raw or not Path(w_raw).is_file():
+            raise ControllerError("FILE_NOT_FOUND", get_translations().local_import.err_no_weights)
+        policy: LocalStoragePolicy = "reference" if str(storage_policy).strip() == "reference" else "copy"
+        c_raw = str(config_path or "").strip()
+        try:
+            spec = self.model_manager.import_local_model(
+                name=name.strip() or Path(w_raw).stem,
+                architecture=architecture.strip(),
+                weights_path=Path(w_raw),
+                config_path=Path(c_raw) if c_raw else None,
+                storage_policy=policy,
+            )
+        except LocalImportError as exc:
+            raise ControllerError(exc.code, exc.message) from exc
+        except Exception as exc:
+            raise ControllerError("LOCAL_IMPORT_FAILED", str(exc)) from exc
+        self._emit("state", self.get_state())
+        return {"model_id": spec.id, "catalog": self.list_models()}
+
+    def remove_local_model(self, model_id: str) -> dict[str, Any]:
+        resolved = self.model_manager.resolve_model_id(model_id)
+        if resolved in self._busy_model_ids():
+            raise ControllerError("BUSY", "Cannot remove a local model while it is active in the queue")
+        removed = self.model_manager.remove_local_model(resolved)
+        if not removed:
+            raise ControllerError("INVALID_TARGET", f"Not a removable local model: {model_id!r}")
+        if self.settings.selected_model == resolved:
+            fallback = self._pick_default_model_id()
+            if fallback:
+                self.settings.selected_model = fallback
+                self.settings_manager.save()
+        self._emit("state", self.get_state())
+        return {"model_id": resolved, "catalog": self.list_models()}
+
+    def cleanup_storage(self, mode: str = "all") -> dict[str, Any]:
+        freed = 0
+        if mode in ("all", "partials"):
+            before = self.model_manager.get_partial_download_bytes()
+            _ = self.model_manager.cleanup_partial_downloads()
+            freed += max(0, before - self.model_manager.get_partial_download_bytes())
+        if mode in ("all", "orphans"):
+            orphans = self.model_manager.find_orphan_caches()
+            if orphans:
+                freed += self.model_manager.delete_orphan_caches(orphans)
+        self._emit("state", self.get_state())
+        return {"freed_mb": round(freed / 1_048_576, 1), "catalog": self.list_models()}
+
+    def open_app_data_dir(self) -> None:
+        self.open_path(str(get_app_data_dir()))
 
     def toggle_favorite(self, model_id: str) -> bool:
         with self._lock:
@@ -749,6 +1030,54 @@ class AppController:
     def remove_job(self, job_id: str) -> dict[str, Any]:
         self.queue_manager.remove_job(job_id)
         return self.queue_snapshot()
+
+    def _job(self, job_id: str) -> Job:
+        job = next((j for j in self.queue_manager.jobs if j.id == job_id), None)
+        if job is None:
+            raise ControllerError("UNKNOWN_JOB", f"Unknown job: {job_id}")
+        return job
+
+    def prioritize_job(self, job_id: str) -> dict[str, Any]:
+        """Moves a pending job to the front of the pending part of the queue."""
+        job = self._job(job_id)
+        if job.status != JobStatus.PENDING:
+            raise ControllerError("INVALID_JOB_STATE", "Only pending jobs can be moved up")
+        self.queue_manager.prioritize_job(job_id)
+        return self.queue_snapshot()
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """Stops the job that is processing now; the rest of the queue continues."""
+        job = self._job(job_id)
+        current = self.queue_manager.current_job
+        if job.status != JobStatus.PROCESSING or current is None or current.id != job_id:
+            raise ControllerError("INVALID_JOB_STATE", "Only the job that is processing now can be stopped")
+        self.queue_manager.cancel_current()
+        return self.queue_snapshot()
+
+    def open_job_input(self, job_id: str) -> None:
+        path = Path(self._job(job_id).input_file)
+        if not path.is_file():
+            raise ControllerError("NOT_FOUND", f"Not found: {path}")
+        self.open_path(str(path))
+
+    def reveal_job_input(self, job_id: str) -> None:
+        """Opens Explorer with the job's input file selected."""
+        path = Path(self._job(job_id).input_file)
+        if not path.exists():
+            raise ControllerError("NOT_FOUND", f"Not found: {path}")
+        if sys.platform == "win32":
+            _ = subprocess.run(
+                ["explorer", f"/select,{path}"],
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            self.open_path(str(path.parent))
+
+    def open_job_output(self, job_id: str) -> None:
+        job = self._job(job_id)
+        out = job.result.output_dir if job.result is not None else job.output_dir
+        self.open_path(out)
 
     def _on_job_updated(self, job: Job) -> None:
         self._emit("job", {"job": job_to_dict(job), "queue": self.queue_snapshot()})

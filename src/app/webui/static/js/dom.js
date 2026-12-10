@@ -119,3 +119,67 @@ export function showModal({ title, sub = "", body = [], actions = [] }) {
   root.replaceChildren(backdrop);
   return backdrop;
 }
+
+// --- Popup menu ("⋯" and right-click). items: [{label, onClick, danger?, disabled?} | "-"] -----------
+let menuEl = null;
+
+export function closeMenu() {
+  if (!menuEl) return false;
+  menuEl.remove();
+  menuEl = null;
+  document.removeEventListener("mousedown", onOutsideMenu, true);
+  window.removeEventListener("blur", closeMenu);
+  window.removeEventListener("resize", closeMenu);
+  return true;
+}
+
+function onOutsideMenu(e) {
+  if (menuEl && !menuEl.contains(e.target)) closeMenu();
+}
+
+export function showMenu(x, y, items, returnFocus = null) {
+  closeMenu();
+  const entries = items.filter(Boolean);
+  if (!entries.length) return null;
+  const buttons = [];
+  menuEl = h("div", { class: "menu", role: "menu" },
+    entries.map((it) => {
+      if (it === "-") return h("div", { class: "menu-sep", role: "separator" });
+      const b = h("button", {
+        type: "button", role: "menuitem", class: it.danger ? "danger" : "", disabled: Boolean(it.disabled),
+        onclick: () => { closeMenu(); returnFocus?.focus?.(); it.onClick(); },
+      }, it.label);
+      buttons.push(b);
+      return b;
+    }),
+  );
+  menuEl.addEventListener("keydown", (e) => {
+    const enabled = buttons.filter((b) => !b.disabled);
+    const idx = enabled.indexOf(document.activeElement);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      enabled[(idx + step + enabled.length) % enabled.length]?.focus();
+    } else if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+      returnFocus?.focus?.();
+    }
+  });
+  document.body.append(menuEl);
+  const r = menuEl.getBoundingClientRect();
+  menuEl.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
+  menuEl.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  document.addEventListener("mousedown", onOutsideMenu, true);
+  window.addEventListener("blur", closeMenu);
+  window.addEventListener("resize", closeMenu);
+  buttons.find((b) => !b.disabled)?.focus();
+  return menuEl;
+}
+
+/** Opens the menu under an anchor button (keyboard- and mouse-friendly). */
+export function showMenuAt(anchor, items) {
+  const r = anchor.getBoundingClientRect();
+  return showMenu(r.left, r.bottom + 2, items, anchor);
+}

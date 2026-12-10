@@ -2,12 +2,12 @@
 
 import { connect, call } from "./api.js";
 import { act, refreshState } from "./actions.js";
-import { closeModal, h, hasOpenModal, toast } from "./dom.js";
+import { closeMenu, closeModal, h, hasOpenModal, toast } from "./dom.js";
 import { notify, store, subscribe, t, updateJob } from "./store.js";
 import { renderBench } from "./views/bench.js";
 import { loadChains, renderLab } from "./views/lab.js";
 import { renderMixer, toggleMixerPlay } from "./views/mixer.js";
-import { loadModels, renderModels } from "./views/models.js";
+import { loadModels, onVerifyEvent, renderModels } from "./views/models.js";
 import { onDropped, renderSeparate } from "./views/separate.js";
 import { renderPlaceholder, renderSettings } from "./views/settings.js";
 import { renderDock, renderFoot, renderRail } from "./views/shell.js";
@@ -90,6 +90,7 @@ subscribe((what) => {
 });
 
 export function navigate(page) {
+  closeMenu();
   if (!PAGES.some((p) => p.id === page)) return;
   store.page = page;
   if (page === "models") void loadModels();
@@ -139,6 +140,8 @@ window.__bsrEvents = (batch) => {
         void loadChains().then(() => store.page === "lab" && notify("lab"));
       }
       queueChanged = true;
+    } else if (kind === "verify") {
+      onVerifyEvent(payload);
     } else if (kind === "dropped") {
       onDropped(payload);
     } else if (kind === "error") {
@@ -172,6 +175,10 @@ window.__bsrReloadTranslations = async () => {
 };
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && closeMenu()) {
+    e.preventDefault();
+    return;
+  }
   if (e.key === "Escape" && hasOpenModal()) {
     e.preventDefault();
     closeModal();

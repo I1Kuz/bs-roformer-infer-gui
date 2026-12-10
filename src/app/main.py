@@ -30,15 +30,14 @@ def _enable_dpi_awareness() -> None:
         _ = ctypes.windll.user32.SetProcessDPIAware()
 
 
-def _requested_ui(argv: list[str]) -> str:
-    """``--ui=web`` (WebView2 PROPHECY interface) or ``--ui=tk`` (classic, default). Env: BSR_UI."""
-    choice = os.environ.get("BSR_UI", "tk")
-    for i, arg in enumerate(argv):
-        if arg.startswith("--ui="):
-            choice = arg.split("=", 1)[1]
-        elif arg == "--ui" and i + 1 < len(argv):
-            choice = argv[i + 1]
-    return "web" if choice.strip().lower() == "web" else "tk"
+def _show_fatal_error(title: str, message: str) -> None:
+    if sys.platform == "win32":
+        import ctypes
+
+        with contextlib.suppress(Exception):
+            _ = ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+            return
+    print(f"{title}: {message}", file=sys.stderr)
 
 
 def main() -> None:
@@ -49,18 +48,15 @@ def main() -> None:
 
     logger = setup_logging()
 
-    if _requested_ui(sys.argv[1:]) == "web":
-        from app.webui.app import run_web_ui, webview_available
+    from app.webui.app import run_web_ui, webview_available
 
-        if webview_available():
-            run_web_ui(debug="--debug" in sys.argv)
-            return
-        logger.warning("pywebview / WebView2 is unavailable; falling back to the classic interface")
+    if not webview_available():
+        msg = "pywebview / Microsoft Edge WebView2 Runtime is required to run BS-RoFormer Infer Studio."
+        logger.error(msg)
+        _show_fatal_error("BS-RoFormer Infer Studio", msg)
+        sys.exit(1)
 
-    from app.gui.main_window import MainWindow
-
-    app = MainWindow()
-    app.mainloop()
+    run_web_ui(debug="--debug" in sys.argv)
 
 
 if __name__ == "__main__":

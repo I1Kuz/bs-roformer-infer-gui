@@ -518,6 +518,17 @@ class WebTranslations:
     bench_empty_history: str
     bench_models_label: str
     bench_ab_btn: str
+    btn_verify: str
+    btn_delete_cache: str
+    btn_import_local: str
+    btn_remove_local: str
+    btn_clean_storage: str
+    btn_help: str
+    storage_label: str
+    cache_total_fmt: str
+    confirm_delete_title: str
+    err_name_required: str
+    btn_more: str
 
 
 @final
@@ -593,11 +604,9 @@ Original Model Architecture & Training:
 • High-Performance Inference Engine:
   OpenMirLab — https://github.com/openmirlab/bs-roformer-infer
 
-User Interface & Windows Styling:
-• Sun Valley ttk Theme (sv-ttk):
-  rdbende — https://github.com/rdbende/Sun-Valley-ttk-theme
-• Windows Modern DWM & Dark Titlebar (pywinstyles):
-  Akascape — https://github.com/Akascape/py-window-styles
+User Interface & Desktop Host:
+• pywebview + Microsoft Edge WebView2:
+  PROPHETIC Studio Workspace (HTML/CSS/ES Modules)
 
 Core Machine Learning & Audio Libraries:
 • PyTorch & CUDA Toolkit:
@@ -1118,6 +1127,17 @@ _EN_TRANSLATIONS = AppTranslations(
         bench_empty_history='No saved benchmark measurements yet.',
         bench_models_label='Models',
         bench_ab_btn='A/B',
+        btn_verify='Verify',
+        btn_delete_cache='Delete cache',
+        btn_import_local='Import local',
+        btn_remove_local='Remove local',
+        btn_clean_storage='Clean temp',
+        btn_help='Help',
+        storage_label='Storage',
+        cache_total_fmt='Cache: {mb} MB',
+        confirm_delete_title='Confirm Deletion',
+        err_name_required='Enter a model name.',
+        btn_more='More actions',
     ),
 )
 
@@ -1177,11 +1197,9 @@ _UK_ABOUT = """BS-RoFormer Infer Studio
 • Високопродуктивний рушій інференсу:
   OpenMirLab — https://github.com/openmirlab/bs-roformer-infer
 
-Користувацький інтерфейс та інтеграція з Windows:
-• Тема оформлення Sun Valley ttk (sv-ttk):
-  rdbende — https://github.com/rdbende/Sun-Valley-ttk-theme
-• Стилізація заголовка та DWM Windows (pywinstyles):
-  Akascape — https://github.com/Akascape/py-window-styles
+Користувацький інтерфейс та десктопна оболонка:
+• pywebview + Microsoft Edge WebView2:
+  Робоча станція PROPHETIC Studio (HTML/CSS/ES Modules)
 
 Машинне навчання та аудіо-бібліотеки:
 • PyTorch & CUDA Toolkit:
@@ -1702,6 +1720,17 @@ _UK_TRANSLATIONS = AppTranslations(
         bench_empty_history='Збережених вимірів бенчмарку ще немає.',
         bench_models_label='Моделі',
         bench_ab_btn='A/B',
+        btn_verify='Перевірити',
+        btn_delete_cache='Видалити кеш',
+        btn_import_local='Імпорт моделі',
+        btn_remove_local='Вилучити локальну',
+        btn_clean_storage='Очистити кеш',
+        btn_help='Довідка',
+        storage_label='Сховище',
+        cache_total_fmt='Кеш: {mb} МБ',
+        confirm_delete_title='Підтвердження видалення',
+        err_name_required='Вкажіть назву моделі.',
+        btn_more='Інші дії',
     ),
 )
 

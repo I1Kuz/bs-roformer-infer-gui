@@ -1,7 +1,7 @@
 // MODELS page: filters | catalog table | detail card.
 
 import { act } from "../actions.js";
-import { h, mount, panel, row, toggle } from "../dom.js";
+import { closeModal, h, meter, mount, panel, row, select, showModal, toast, toggle } from "../dom.js";
 import { store, t } from "../store.js";
 
 const ui = { query: "", installedOnly: false, favoritesOnly: false, arch: "", sel: null, sort: "name" };
@@ -30,11 +30,215 @@ function rerender() {
   renderModels(document.getElementById("page-models"), store.state);
 }
 
+// --- Integrity check (runs in Python; progress/result arrive as "verify" events) -----------------
+
+function verifyBox(m) {
+  const v = store.verify;
+  if (!v || v.model_id !== m.id) return null;
+  return h("div", { class: "verify-box", id: "verify-box", "aria-live": "polite" },
+    h("div", { class: "mini" }, t("model_dialog.verify_title", "Integrity Check")),
+    meter("", "", v.fraction, v.fraction > 0 ? "solid" : "indet"),
+    h("div", { class: "dim", id: "verify-detail" }, v.detail || "…"),
+  );
+}
+
+function showVerifyReport(name, result) {
+  const actions = [h("button", { type: "button", class: result.can_redownload ? "ghost" : "primary", onclick: closeModal }, "OK")];
+  if (result.can_redownload) {
+    actions.push(h("button", {
+      type: "button", class: "primary",
+      onclick: async () => {
+        closeModal();
+        const res = await act("redownload_model", result.model_id);
+        if (res?.catalog) { store.models = res.catalog; rerenderIfVisible(); }
+      },
+    }, t("web.btn_download", "Download")));
+  }
+  showModal({
+    title: t("model_dialog.verify_title", "Integrity Check"),
+    sub: name,
+    body: [
+      h("pre", { class: `report-pre ${result.ok ? "" : "st-warn"}` }, result.message || result.status),
+      result.can_redownload ? h("p", {}, t("model_dialog.verify_redownload_prompt", "Delete the damaged files and download the model again?")) : null,
+    ],
+    actions,
+  });
+}
+
+/** Handles Python "verify" events: started | progress | done. */
+export function onVerifyEvent(ev) {
+  if (ev.kind === "started" || ev.kind === "progress") {
+    const first = !store.verify || store.verify.model_id !== ev.model_id;
+    store.verify = { model_id: ev.model_id, fraction: ev.fraction || 0, detail: ev.detail || "" };
+    const box = document.getElementById("verify-box");
+    if (box && !first) {
+      // Update in place: a full re-render ten times a second would steal focus from the search field.
+      const bar = box.querySelector(".bar");
+      bar.classList.toggle("indet", !(ev.fraction > 0));
+      bar.classList.toggle("solid", ev.fraction > 0);
+      bar.querySelector("i").style.width = `${(Math.max(0, Math.min(1, ev.fraction || 0)) * 100).toFixed(1)}%`;
+      box.querySelector("#verify-detail").textContent = ev.detail || "…";
+    } else {
+      rerenderIfVisible();
+    }
+    return;
+  }
+  if (ev.kind !== "done") return;
+  store.verify = null;
+  if (ev.result?.catalog) store.models = ev.result.catalog;
+  rerenderIfVisible();
+  if (ev.cancelled) toast(ev.message || t("model_dialog.verify_cancelled", "Integrity check cancelled."));
+  else if (ev.error) toast(ev.error, "error");
+  else if (ev.result) showVerifyReport(ev.name || ev.model_id, ev.result);
+}
+
+function rerenderIfVisible() {
+  if (store.page === "models") rerender();
+}
+
+function openEditLocalModal(m) {
+  const nameIn = h("input", { type: "text", value: m.name, maxLength: 120, "aria-label": t("model_dialog.edit_name_label", "Display Name") });
+  const descIn = h("textarea", { maxLength: 2000, "aria-label": t("model_dialog.edit_description_label", "Description") });
+  descIn.value = m.description || "";
+  const save = async () => {
+    const name = nameIn.value.trim();
+    if (!name) { toast(t("web.err_name_required", "Enter a model name."), "error"); nameIn.focus(); return; }
+    const res = await act("update_local_model", m.id, name, descIn.value);
+    if (res?.catalog) {
+      store.models = res.catalog;
+      closeModal();
+      rerender();
+    }
+  };
+  nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") void save(); });
+  showModal({
+    title: t("model_dialog.edit_local_title", "Edit Local Model"),
+    sub: m.id,
+    body: [
+      h("div", { class: "row" }, h("span", {}, t("model_dialog.edit_name_label", "Display Name").replace(/:$/, "")), nameIn),
+      h("div", { class: "mini" }, t("model_dialog.edit_description_label", "Description").replace(/:$/, "")),
+      descIn,
+    ],
+    actions: [
+      h("button", { type: "button", class: "ghost", onclick: closeModal }, t("web.modal_cancel", "Cancel")),
+      h("button", { type: "button", class: "primary", onclick: save }, t("model_dialog.btn_save", "Save")),
+    ],
+  });
+  nameIn.focus();
+  nameIn.select();
+}
+
+function confirmActionModal(title, bodyText, confirmLabel, danger, onConfirm) {
+  showModal({
+    title,
+    body: [h("div", { style: { whiteSpace: "pre-wrap", fontSize: "12px", lineHeight: "1.5" } }, bodyText)],
+    actions: [
+      h("button", { type: "button", class: "ghost", onclick: closeModal }, t("web.modal_cancel", "Cancel")),
+      h("button", {
+        type: "button", class: danger ? "stop" : "primary",
+        onclick: async () => { closeModal(); await onConfirm(); },
+      }, confirmLabel),
+    ],
+  });
+}
+
+function openImportLocalModal(data, s) {
+  const archList = data.local_architectures || ["mel_band_roformer", "bs_roformer", "mdx23c", "scnet", "bandit_v2", "bandit", "vr"];
+  let chosenArch = archList[0] || "mel_band_roformer";
+  let policy = "copy";
+  const nameIn = h("input", { type: "text", placeholder: "My Custom RoFormer" });
+  const weightsIn = h("input", { type: "text", placeholder: "weights.ckpt / .safetensors" });
+  const configIn = h("input", { type: "text", placeholder: "config.yaml" });
+  const matchNote = h("div", { class: "dim", style: { fontSize: "11px", marginTop: "6px" } }, "");
+
+  showModal({
+    title: t("local_import.title", "Import Local Model"),
+    sub: "checkpoint + config",
+    body: [
+      h("div", { class: "row" }, h("span", {}, t("local_import.model_name", "Model Name")), nameIn),
+      h("div", { class: "row" }, h("span", {}, t("local_import.architecture", "Architecture")), select(chosenArch, archList, (v) => { chosenArch = v; })),
+      h("div", { class: "mini" }, t("local_import.weights_file", "Weights File")),
+      h("div", { class: "lab-file-row" },
+        weightsIn,
+        h("button", {
+          type: "button", class: "sm",
+          onclick: async () => {
+            const res = await act("pick_weights_file");
+            if (!res) return;
+            weightsIn.value = res.weights_path || "";
+            if (!nameIn.value.trim() && res.suggested_name) nameIn.value = res.suggested_name;
+            if (!configIn.value.trim() && res.config_path) {
+              configIn.value = res.config_path;
+              matchNote.textContent = t("local_import.config_autofilled_fmt", "Auto-detected config: {name}", { name: res.config_path.split(/[\\/]/).pop() });
+            }
+          },
+        }, t("local_import.browse", "Browse...")),
+      ),
+      h("div", { class: "mini" }, t("local_import.config_file", "YAML Config File")),
+      h("div", { class: "lab-file-row" },
+        configIn,
+        h("button", {
+          type: "button", class: "sm",
+          onclick: async () => {
+            const res = await act("pick_config_file");
+            if (res?.config_path) configIn.value = res.config_path;
+          },
+        }, t("local_import.browse", "Browse...")),
+      ),
+      h("div", { class: "btnrow" },
+        h("button", {
+          type: "button", class: "sm ghost",
+          disabled: Boolean(s?.settings?.offline_mode),
+          onclick: async () => {
+            const w = weightsIn.value.trim();
+            if (!w) { matchNote.textContent = t("local_import.match_need_weights", "Select weights first."); return; }
+            const res = await act("match_local_config", chosenArch, w);
+            if (!res) return;
+            if (res.matched) {
+              configIn.value = res.config_path;
+              matchNote.textContent = t("local_import.match_found_fmt", "Matched config from {name}", { name: res.source_model_name });
+            } else {
+              matchNote.textContent = t("local_import.match_none", "No matching catalog config found.");
+            }
+          },
+        }, t("local_import.btn_match_config", "Auto-Match Catalog Config")),
+      ),
+      matchNote,
+      h("div", { class: "row" },
+        h("span", {}, t("local_import.storage_policy", "Storage")),
+        select(policy, [
+          { value: "copy", label: t("local_import.policy_copy", "Copy into library") },
+          { value: "reference", label: t("local_import.policy_reference", "Reference in place") },
+        ], (v) => { policy = v; }),
+      ),
+      h("div", { class: "dim", style: { fontSize: "10px", marginTop: "8px", lineHeight: "1.4" } }, t("local_import.security_note", "")),
+    ],
+    actions: [
+      h("button", { type: "button", class: "ghost", onclick: closeModal }, t("local_import.btn_cancel", "Cancel")),
+      h("button", {
+        type: "button", class: "primary",
+        onclick: async () => {
+          const w = weightsIn.value.trim();
+          if (!w) { toast(t("local_import.err_no_weights", "Select a weights file."), "error"); return; }
+          const res = await act("import_local_model", nameIn.value.trim(), chosenArch, w, configIn.value.trim() || null, policy);
+          if (res?.catalog) {
+            store.models = res.catalog;
+            ui.sel = res.model_id || ui.sel;
+            closeModal();
+            rerender();
+          }
+        },
+      }, t("local_import.btn_import", "Import Model")),
+    ],
+  });
+}
+
 function detail(m, s) {
   if (!m) return panel({ title: t("web.nav_models", "Models"), sub: "detail" }, h("div", { class: "empty" }, "—"));
   const current = s?.model?.id === m.id;
   const dl = s?.downloads;
   const downloading = m.download || (dl && dl.active === m.id);
+  const storageText = m.managed_mb ? `${m.storage_location || "managed"} (${m.managed_mb} MB)` : (m.storage_location && m.storage_location !== "none" ? m.storage_location : "—");
   return panel(
     { title: t("web.nav_models", "Models"), sub: m.architecture, live: current },
     h("div", { class: "detail" },
@@ -45,9 +249,12 @@ function detail(m, s) {
       row(t("web.stems_label", "Stems"), m.stems.join(", ")),
       row("Size", m.size_mb ? `${m.size_mb} MB` : "—"),
       row(t("web.vram_label", "VRAM"), m.vram_gb ? `~${m.vram_gb} GB` : "—"),
+      row(t("web.storage_label", "Storage"), storageText),
       m.author ? row("Author", m.author) : null,
       row("Status", m.installed ? t("web.status_installed", "Installed") : downloading ? t("web.status_downloading", "Downloading") : t("web.status_online", "Online"), m.installed ? "st-ok" : "st-warn"),
+      m.description && m.description !== m.notes ? h("div", { class: "notes" }, m.description) : null,
       m.notes ? h("div", { class: "notes" }, m.notes) : null,
+      verifyBox(m),
       h("div", { class: "actions" },
         h("button", {
           class: "primary", type: "button", disabled: current,
@@ -57,6 +264,50 @@ function detail(m, s) {
           ? downloading
             ? h("button", { type: "button", onclick: async () => { await act("cancel_download", m.id); await loadModels(); rerender(); } }, t("web.btn_cancel", "Cancel"))
             : h("button", { type: "button", onclick: async () => { await act("download_models", [m.id]); await loadModels(); rerender(); } }, t("web.btn_download", "Download"))
+          : store.verify?.model_id === m.id
+            ? h("button", { type: "button", onclick: () => act("cancel_verify") }, t("model_dialog.btn_cancel_verify", "Cancel Verify"))
+            : h("button", {
+                type: "button",
+                disabled: Boolean(store.verify),
+                onclick: async () => {
+                  const res = await act("verify_model", m.id);
+                  if (res && !store.verify) onVerifyEvent({ kind: "started", model_id: m.id, fraction: 0, detail: "" });
+                },
+              }, t("web.btn_verify", "Verify")),
+        m.can_delete
+          ? h("button", {
+              type: "button", class: "danger",
+              onclick: () => confirmActionModal(
+                t("web.confirm_delete_title", "Confirm Deletion"),
+                t("model_dialog.confirm_delete_body", "Delete cached files for {name} ({size})?", { name: m.name, size: `${m.managed_mb} MB` }),
+                t("web.btn_delete_cache", "Delete cache"),
+                true,
+                async () => {
+                  const res = await act("delete_model_cache", m.id);
+                  if (res?.catalog) store.models = res.catalog;
+                  rerender();
+                },
+              ),
+            }, t("web.btn_delete_cache", "Delete cache"))
+          : null,
+        m.source === "local"
+          ? h("button", { type: "button", onclick: () => openEditLocalModal(m) }, t("model_dialog.btn_edit_local", "Edit Local...").replace(/\.\.\.$|…$/, ""))
+          : null,
+        m.source === "local"
+          ? h("button", {
+              type: "button", class: "danger",
+              onclick: () => confirmActionModal(
+                t("web.confirm_delete_title", "Confirm Deletion"),
+                m.name,
+                t("web.btn_remove_local", "Remove local"),
+                true,
+                async () => {
+                  const res = await act("remove_local_model", m.id);
+                  if (res?.catalog) store.models = res.catalog;
+                  rerender();
+                },
+              ),
+            }, t("web.btn_remove_local", "Remove local"))
           : null,
         h("button", {
           class: "ghost", type: "button",
@@ -119,7 +370,22 @@ export function renderModels(root, s) {
       )),
     ),
   );
-  const catalog = panel({ title: t("web.nav_models", "Models"), sub: "catalog" }, table);
+  const catalogTools = [
+    h("button", { type: "button", class: "sm ghost", onclick: () => openImportLocalModal(data, s) }, `+ ${t("web.btn_import_local", "Import local")}`),
+    h("button", {
+      type: "button", class: "sm ghost",
+      onclick: async () => {
+        const res = await act("cleanup_storage", "all");
+        if (res?.catalog) {
+          store.models = res.catalog;
+          toast(`${t("web.btn_clean_storage", "Clean temp")}: ${res.freed_mb ?? 0} MB`);
+          rerender();
+        }
+      },
+    }, t("web.btn_clean_storage", "Clean temp")),
+  ];
+  const sub = data.cache_mb != null ? t("web.cache_total_fmt", "Cache: {mb} MB", { mb: data.cache_mb }) : "catalog";
+  const catalog = panel({ title: t("web.nav_models", "Models"), sub, tools: catalogTools }, table);
   catalog.querySelector(".pb").style.padding = "0";
 
   mount(root, filters, catalog, detail(all.find((m) => m.id === ui.sel), s));

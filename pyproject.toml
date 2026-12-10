@@ -10,8 +10,6 @@ authors = [
 urls = { Repository = "https://github.com/I1Kuz/bs-roformer-infer-gui" }
 requires-python = "==3.12.*"
 dependencies = [
-    "sv-ttk",
-    "pywinstyles",
     "pymss==2.5.0",
     "demucs-infer==4.4.0",
     "soxr>=1.2.0",
@@ -64,7 +62,7 @@ select = [
 ignore = [
     "E501",   # Line too long (handled by formatter / readability)
     "SIM108", # Use ternary operator instead of if-else (clarity preference)
-    "B009",   # Constant getattr for tkinter overload resolution
+    "B009",   # Constant getattr for cross-platform ctypes/typing resolution
     "RUF001", # Ambiguous characters (Cyrillic in i18n translations)
     "RUF002", # Ambiguous characters in docstrings
     "RUF003", # Ambiguous characters in comments

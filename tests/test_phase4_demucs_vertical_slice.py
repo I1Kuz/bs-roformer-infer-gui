@@ -877,11 +877,18 @@ def test_phase4_snapshot_prep_matches_gui_selection_rules(tmp_path: Path) -> Non
     assert snap.model_options["seed"] is None
 
 
-def test_phase4_gui_progress_updates_never_hash_weights_on_tk_thread(
+def test_phase4_gui_progress_updates_never_hash_weights_on_ui_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.gui.main_window import MainWindow
+    from typing import cast
+    from unittest.mock import patch
+
     from app.inference import artifacts as artifacts_mod
+    from app.inference.queue_manager import QueueManager
+    from app.models.local_store import LocalModelStore
+    from app.storage.settings import SettingsManager
+    from app.ui_core.controller import AppController
+    from tests.test_webui_controller import FakeQueue
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
     store = ArtifactStore(managed_root=tmp_path / "managed_models")
@@ -907,99 +914,65 @@ def test_phase4_gui_progress_updates_never_hash_weights_on_tk_thread(
     _ = cat_file.write_text(json.dumps([spec_dict]), encoding="utf-8")
 
     # Monitor full SHA-256 hashing and weight inspection calls
-    digest_threads: list[int] = []
+    digest_calls: list[int] = []
     orig_compute = artifacts_mod.compute_file_digest
 
     def _spy_digest(path: Path) -> tuple[int, str]:
-        digest_threads.append(threading.get_ident())
+        digest_calls.append(threading.get_ident())
         return orig_compute(path)
 
     monkeypatch.setattr(artifacts_mod, "compute_file_digest", _spy_digest)
 
-    # Pre-populate verified checkpoint in ArtifactStore so SHA-256 hashing WOULD happen if called
     def _copy(_u: Any, dest: Path, _cb: Any) -> None:
         _ = dest.write_bytes(ckpt_src.read_bytes())
 
     writer_store = ArtifactStore(managed_root=tmp_path / "managed_models", downloader=_copy)
     spec_custom = ModelSpec.from_dict(spec_dict)
     _ = writer_store.resolve(spec_custom, offline_mode=False)
-    digest_threads.clear()
+    digest_calls.clear()
 
-    # Cold ModelManager init must NOT compute SHA-256 digests on the main thread
-    mm = ModelManager(catalog_path=cat_file, artifact_store=store)
-    assert digest_threads == []
+    # Cold ModelManager init + AppController init must NOT compute SHA-256 digests
+    mm = ModelManager(catalog_path=cat_file, artifact_store=store, local_store=LocalModelStore(tmp_path / "local"))
+    assert digest_calls == []
     meta_cold = mm.get_model("demucs.htdemucs_6s")
     assert meta_cold is not None and meta_cold.installed is True
 
-    # Construct lightweight MainWindow-like harness reusing the real MainWindow progress handlers
-    scheduled_callbacks: list[Any] = []
-    done_event = threading.Event()
-    main_tid = threading.get_ident()
-
-    class _FakeQueuePanel:
-        def update_job(self, _job: Job) -> None:
-            pass
-
-    class _FakeQM:
-        is_running = True
-
-    class _FakeStatusVar:
-        def set(self, _val: str) -> None:
-            pass
-
-    class _FakeWin:
-        def __init__(self) -> None:
-            self.model_manager = mm
-            self.queue_panel = _FakeQueuePanel()
-            self.queue_manager = _FakeQM()
-            self.status_var = _FakeStatusVar()
-            self._status_refresh_lock = threading.Lock()
-            self._status_refresh_inflight = False
-            self._status_refresh_rerun = False
-            self._closing = False
-
-        def _update_start_button(self) -> None:
-            pass
-
-        def _update_model_card(self) -> None:
-            done_event.set()
-
-        def _safe_after(self, _ms: int, func: Any, *args: Any) -> None:
-            scheduled_callbacks.append((func, args))
-            func(*args)
-
-        def _schedule_installed_status_refresh(self) -> None:
-            MainWindow._schedule_installed_status_refresh(self)  # type: ignore[arg-type]
-
-    fake_win = _FakeWin()
-
-    # 30 PROCESSING progress updates must NEVER compute SHA-256 or read checkpoints
-    for step in range(30):
-        proc_job = Job(
-            id="job-prog",
-            input_file="track.wav",
-            output_dir="out",
-            model_id="demucs.htdemucs_6s",
-            status=JobStatus.PROCESSING,
-            progress=float(step) / 30.0,
-        )
-        MainWindow._on_job_updated(fake_win, proc_job)  # type: ignore[arg-type]
-
-    time.sleep(0.05)
-    assert digest_threads == [], f"Progress updates triggered SHA-256 weight reads: {digest_threads}"
-
-    # When job finishes, refresh runs off the Tk thread (worker thread id != main_tid) and schedules card update
-    fake_win.queue_manager.is_running = False
-    fin_job = Job(
-        id="job-prog",
-        input_file="track.wav",
-        output_dir="out",
-        model_id="demucs.htdemucs_6s",
-        status=JobStatus.FINISHED,
-        progress=1.0,
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    with patch("app.storage.settings.get_settings_dir", return_value=settings_dir):
+        sm = SettingsManager()
+    sm.settings_file = settings_dir / "settings.json"
+    emitted: list[str] = []
+    ctl = AppController(
+        settings_manager=sm,
+        model_manager=mm,
+        queue_manager=cast(QueueManager, cast(object, FakeQueue())),
+        emit=lambda kind, _payload: emitted.append(kind),
     )
-    MainWindow._on_job_updated(fake_win, fin_job)  # type: ignore[arg-type]
-    assert done_event.wait(timeout=5.0)
-    assert len(digest_threads) >= 1
-    assert all(tid != main_tid for tid in digest_threads), "SHA-256 verification ran on GUI thread instead of background!"
-    assert any(fn == fake_win._update_model_card for fn, _ in scheduled_callbacks)
+    try:
+        # 30 PROCESSING progress updates must NEVER compute SHA-256 or read checkpoints
+        for step in range(30):
+            proc_job = Job(
+                id="job-prog",
+                input_file="track.wav",
+                output_dir="out",
+                model_id="demucs.htdemucs_6s",
+                status=JobStatus.PROCESSING,
+                progress=float(step) / 30.0,
+            )
+            ctl._on_job_updated(proc_job)  # pyright: ignore[reportPrivateUsage]
+            _ = ctl.get_state()
+
+        assert digest_calls == [], f"Progress updates triggered SHA-256 weight reads: {digest_calls}"
+        assert emitted.count("job") == 30
+
+        # Explicit on-demand verification performs full SHA-256 verification cleanly (and catches corruption)
+        res = ctl.verify_model("demucs.htdemucs_6s")
+        assert res["ok"] is True and res["status"] == "ok"
+
+        cached_ckpt = next((tmp_path / "managed_models").rglob("*.th"))
+        cached_ckpt.write_bytes(b"corrupted" + cached_ckpt.read_bytes()[9:])
+        res_bad = ctl.verify_model("demucs.htdemucs_6s")
+        assert res_bad["status"] == "corrupted" and res_bad["damaged"] is True
+    finally:
+        ctl.close()

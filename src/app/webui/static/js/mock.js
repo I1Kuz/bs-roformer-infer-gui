@@ -1,10 +1,12 @@
 // Mock backend for previewing the UI in a normal browser (no Python). Mirrors the AppController payloads.
 
 export function createMock(push) {
+  let verifyCancel = false;
   const models = [
     { id: "roformer-model-bs-roformer-sw-by-jarredou", name: "BS-RoFormer SW", architecture: "bs_roformer", category: "Multi-stem", stems: ["vocals", "drums", "bass", "guitar", "piano", "other"], installed: true, size_mb: 698, source: "builtin", favorite: true, recommended: ["multi_stem"], vram_gb: 5.5, author: "jarredou", notes: "6-stem BS-RoFormer.", download: "" },
     { id: "demucs.htdemucs_ft", name: "HTDemucs FT (4-Stem)", architecture: "htdemucs_ft", category: "Multi-stem", stems: ["drums", "bass", "other", "vocals"], installed: false, size_mb: 320, source: "builtin", favorite: false, recommended: ["multi_stem"], vram_gb: 3.5, author: "Meta", notes: "", download: "" },
     { id: "kim_melbandroformer", name: "Mel-Band RoFormer Kim", architecture: "mel_band_roformer", category: "Vocals", stems: ["vocals"], installed: true, size_mb: 870, source: "pymss", favorite: false, recommended: ["vocals"], vram_gb: 4.5, author: "Kimberley Jensen", notes: "Strong vocal model.", download: "" },
+    { id: "local.my-vocal-model", name: "My Vocal RoFormer", architecture: "mel_band_roformer", category: "Custom / Local", stems: ["vocals", "other"], installed: true, size_mb: 410, source: "local", favorite: false, recommended: [], vram_gb: 4, author: "", notes: "", description: "Fine-tuned on my own stems.", download: "" },
     { id: "uvr-denoise", name: "UVR Denoise", architecture: "vr", category: "Denoise", stems: ["noise", "no noise"], installed: false, size_mb: 120, source: "pymss", favorite: false, recommended: ["denoise"], vram_gb: 2, author: "aufr33", notes: "", download: "" },
   ];
   const card = {
@@ -235,7 +237,64 @@ export function createMock(push) {
       card.derived = card.derived.map((d) => ({ ...d, enabled: derived.includes(d.name) }));
       return ok(state);
     },
-    list_models: () => ok({ models, selected: card.id }),
+    list_models: () => ok({
+      models: models.map((m) => ({
+        ...m,
+        storage_location: m.installed ? "managed" : "none",
+        managed_mb: m.installed ? m.size_mb : 0,
+        can_delete: Boolean(m.installed && m.source !== "local"),
+      })),
+      selected: card.id,
+      cache_mb: models.filter((m) => m.installed).reduce((a, m) => a + m.size_mb, 0),
+      local_architectures: ["mel_band_roformer", "bs_roformer", "mdx23c", "scnet", "bandit_v2", "bandit", "vr"],
+    }),
+    verify_model: (id) => {
+      const m = models.find((x) => x.id === id);
+      let frac = 0;
+      verifyCancel = false;
+      push([{ kind: "verify", payload: { kind: "started", model_id: id, fraction: 0, detail: "" } }]);
+      const timer = setInterval(() => {
+        if (verifyCancel) {
+          clearInterval(timer);
+          push([{ kind: "verify", payload: { kind: "done", model_id: id, name: m?.name, cancelled: true, message: "Integrity check cancelled." } }]);
+          return;
+        }
+        frac = Math.min(1, frac + 0.07);
+        const mb = Math.round((m?.size_mb || 100) * frac);
+        push([{ kind: "verify", payload: { kind: "progress", model_id: id, fraction: frac, detail: `${Math.round(frac * 100)}% (${mb} / ${m?.size_mb || 100} MB)` } }]);
+        if (frac >= 1) {
+          clearInterval(timer);
+          const damaged = id === "kim_melbandroformer";
+          push([{ kind: "verify", payload: { kind: "done", model_id: id, name: m?.name, result: {
+            model_id: id, status: damaged ? "corrupted" : "ok", ok: !damaged, damaged, can_redownload: damaged,
+            message: damaged ? `${m?.name}: checksum mismatch\nmodel.ckpt — expected 3f2a…, got 9c41…` : `${m?.name}: all files verified (SHA-256 OK)`,
+            catalog: structuredClone({ models, selected: card.id, cache_mb: 1568 }),
+          } } }]);
+        }
+      }, 250);
+      return ok({ model_id: id });
+    },
+    cancel_verify: () => { verifyCancel = true; return ok(null); },
+    verify_status: () => ok({ model_id: null }),
+    redownload_model: (id) => { state.downloads = { active: id, fraction: 0, pending: [] }; return ok({ model_id: id, catalog: { models, selected: card.id, cache_mb: 1568 } }); },
+    update_local_model: (id, name, description) => {
+      const m = models.find((x) => x.id === id);
+      if (!m || m.source !== "local") return Promise.resolve({ ok: false, error: { code: "INVALID_TARGET", message: "Not an editable local model" } });
+      Object.assign(m, { name, description });
+      return ok({ model_id: id, catalog: { models, selected: card.id, cache_mb: 1568 } });
+    },
+    delete_model_cache: (id) => { const m = models.find((x) => x.id === id); if (m) m.installed = false; return ok({ model_id: id, freed_mb: m?.size_mb || 0 }); },
+    pick_weights_file: () => ok({ weights_path: "D:/CustomModels/my_roformer.ckpt", suggested_name: "my_roformer", config_path: "D:/CustomModels/my_roformer.yaml" }),
+    pick_config_file: () => ok({ config_path: "D:/CustomModels/my_roformer.yaml" }),
+    match_local_config: () => ok({ matched: true, config_path: "D:/CustomModels/matched.yaml", source_model_name: "BS-RoFormer SW" }),
+    import_local_model: (name, arch) => {
+      const id = `local.${String(name || "custom").toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
+      models.push({ id, name: name || "Custom", architecture: arch || "bs_roformer", category: "Custom / Local", stems: ["vocals", "instrumental"], installed: true, size_mb: 120, source: "local", favorite: false, recommended: [], vram_gb: 3.0, author: "", notes: "", download: "" });
+      return ok({ model_id: id, catalog: null });
+    },
+    remove_local_model: (id) => { const i = models.findIndex((x) => x.id === id); if (i >= 0) models.splice(i, 1); return ok({ model_id: id }); },
+    cleanup_storage: () => ok({ freed_mb: 0, catalog: null }),
+    open_app_data: () => ok(null),
     toggle_favorite: (id) => { const m = models.find((x) => x.id === id); m.favorite = !m.favorite; return ok(m.favorite); },
     download_models: (ids) => {
       state.downloads = { active: ids[0], fraction: 0.2, pending: ids.slice(1) };
@@ -252,6 +311,26 @@ export function createMock(push) {
     stop: () => { state.queue.running = false; return ok(state.queue); },
     clear_finished: () => { state.queue.jobs = state.queue.jobs.filter((j) => !["Finished", "Failed", "Cancelled"].includes(j.status)); recount(); return ok(state.queue); },
     clear_all: () => { state.queue.jobs = []; recount(); return ok(state.queue); },
+    prioritize_job: (id) => {
+      const jobs = state.queue.jobs;
+      const i = jobs.findIndex((j) => j.id === id);
+      if (i < 0 || jobs[i].status !== "Pending") return Promise.resolve({ ok: false, error: { code: "INVALID_JOB_STATE", message: "Only pending jobs can be moved up" } });
+      const [job] = jobs.splice(i, 1);
+      const first = jobs.findIndex((j) => j.status === "Pending");
+      jobs.splice(first < 0 ? jobs.length : first, 0, job);
+      return ok(state.queue);
+    },
+    cancel_job: (id) => {
+      const j = state.queue.jobs.find((x) => x.id === id);
+      if (j && j.status === "Processing") Object.assign(j, { status: "Cancelled", phase: "cancelled", status_text: "Cancelled" });
+      const next = state.queue.jobs.find((x) => x.status === "Pending");
+      if (next) Object.assign(next, { status: "Processing", phase: "separating", status_text: "Separating", progress: 0 });
+      recount();
+      return ok(state.queue);
+    },
+    open_job_input: () => ok(null),
+    reveal_job_input: () => ok(null),
+    open_job_output: () => ok(null),
     remove_job: (id) => { state.queue.jobs = state.queue.jobs.filter((j) => j.id !== id); recount(); return ok(state.queue); },
     open_path: () => ok(null),
     pick_files: () => ok({ added: 0, found: 0 }),

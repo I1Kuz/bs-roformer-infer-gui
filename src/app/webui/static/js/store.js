@@ -7,6 +7,7 @@ export const store = {
   tr: {},
   models: null,
   chainsData: null,
+  verify: null,
   page: "separate",
   preview: false,
 };

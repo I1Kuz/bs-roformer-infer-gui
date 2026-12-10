@@ -981,7 +981,7 @@ class QueueManager:
         self.ui_event_queue.put(UIEvent(event_type="update", job=job))
 
     def process_ui_events(self) -> None:
-        """Called from Tkinter after() poll loop on the main thread."""
+        """Drains pending job status events from worker callbacks on the UI event loop."""
         while True:
             try:
                 event = self.ui_event_queue.get_nowait()
