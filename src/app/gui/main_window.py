@@ -17,6 +17,7 @@ from app.core.i18n import (
 )
 from app.core.logging import get_logger
 from app.core.paths import get_resources_dir
+from app.gui.dialogs.benchmark_dialog import BenchmarkDialog
 from app.gui.dialogs.help_dialog import HelpDialog
 from app.gui.dialogs.model_selector import ModelSelectorDialog
 from app.gui.styles import (
@@ -29,7 +30,9 @@ from app.gui.styles import (
     apply_theme,
 )
 from app.gui.utils import apply_dark_titlebar
+from app.gui.widgets.model_params_panel import ModelParamsPanel, compact_overrides, resolve_export_selection
 from app.gui.widgets.queue_panel import QueuePanel
+from app.inference.benchmark_runner import BenchmarkTask
 from app.inference.contracts import (
     ArtifactPolicy,
     ClippingPolicy,
@@ -45,9 +48,17 @@ from app.inference.job import (
     get_chunk_preset_key,
     get_chunk_preset_label,
 )
-from app.inference.job_builder import build_raw_options_for_spec
+from app.inference.job_builder import (
+    COMMON_CONTROL_KEYS,
+    apply_option_overrides,
+    build_raw_options_for_spec,
+    matching_preset_id,
+)
+from app.inference.options import allowed_precisions, coerce_precision
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.inference.queue_manager import QueueManager
+from app.models.benchmarks import BenchmarkStore
+from app.models.contracts import ModelPresetSpec, ModelSpec
 from app.models.manager import ModelManager, ModelMetadata
 from app.storage.settings import SettingsManager
 
@@ -87,6 +98,8 @@ class MainWindow(tk.Tk):
 
         self.model_manager = ModelManager()
         self.hardware = HardwareDetector()
+        self.benchmark_store = BenchmarkStore(self.model_manager.get_managed_cache_dir().parent / "benchmarks.json")
+        self.model_manager.set_measured_vram_provider(self._measured_vram_for)
         self.queue_manager = QueueManager(self.settings, self._on_job_updated)
         self._status_refresh_lock: threading.Lock = threading.Lock()
         self._status_refresh_inflight: bool = False
@@ -159,6 +172,9 @@ class MainWindow(tk.Tk):
 
         # Migrate legacy selected_model IDs and ensure a valid default model on clean startup
         _ = self.settings_manager.migrate_selected_model(self.model_manager.resolve_model_id)
+        if self.settings_manager.reconcile_model_ids(self.model_manager.resolve_model_id, self.model_manager.specs.keys()):
+            self.settings_manager.save()
+        self.model_manager.set_mirror_preference(self.settings.download_mirror)
         if not self.settings.selected_model or self.model_manager.get_model_spec(self.settings.selected_model) is None:
             default_id = self._pick_default_model_id()
             if default_id:
@@ -409,15 +425,26 @@ class MainWindow(tk.Tk):
             width=14,
         )
         device_combo.grid(row=0, column=1, sticky="w", pady=4, padx=5)
-        _ = device_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+        _ = device_combo.bind("<<ComboboxSelected>>", lambda _: self._on_device_changed())
 
         self.lbl_vram = ttk.Label(self.adv_frame, text=t.settings.vram_limit)
         self.lbl_vram.grid(row=0, column=2, sticky="w", pady=4, padx=15)
         vram_str = f"{self.settings.vram_limit:.1f}".rstrip("0").rstrip(".") if self.settings.vram_limit > 0 else "0"
         self.vram_var = tk.StringVar(value=vram_str)
-        vram_entry = ttk.Entry(self.adv_frame, textvariable=self.vram_var, width=10)
-        vram_entry.grid(row=0, column=3, sticky="w", pady=4, padx=5)
+        vram_prec_frame = ttk.Frame(self.adv_frame)
+        vram_prec_frame.grid(row=0, column=3, sticky="w", pady=4, padx=5)
+        vram_entry = ttk.Entry(vram_prec_frame, textvariable=self.vram_var, width=10)
+        vram_entry.pack(side="left")
         _ = vram_entry.bind("<FocusOut>", lambda _: self._save_settings())
+
+        self.lbl_precision = ttk.Label(vram_prec_frame, text=t.settings.precision)
+        self.lbl_precision.pack(side="left", padx=(15, 4))
+        self.precision_var = tk.StringVar(value=self._precision_display(self.settings.precision))
+        self.precision_combo = ttk.Combobox(
+            vram_prec_frame, textvariable=self.precision_var, state="readonly", width=8
+        )
+        self.precision_combo.pack(side="left")
+        _ = self.precision_combo.bind("<<ComboboxSelected>>", lambda _: self._on_precision_selected())
 
         # Grid row 1
         self.lbl_chunk = ttk.Label(self.adv_frame, text=t.settings.chunk_size)
@@ -427,7 +454,7 @@ class MainWindow(tk.Tk):
             self.adv_frame, textvariable=self.chunk_var, state="readonly", width=22
         )
         self.chunk_combo.grid(row=1, column=1, sticky="w", pady=4, padx=5)
-        _ = self.chunk_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+        _ = self.chunk_combo.bind("<<ComboboxSelected>>", lambda _: self._on_common_param_changed())
 
         self.lbl_format = ttk.Label(self.adv_frame, text=t.settings.export_format)
         self.lbl_format.grid(row=1, column=2, sticky="w", pady=4, padx=15)
@@ -461,7 +488,7 @@ class MainWindow(tk.Tk):
             command=self._on_overlap_change,
         )
         self.overlap_scale.pack(side="left", fill="x", expand=True, padx=8)
-        _ = self.overlap_scale.bind("<ButtonRelease-1>", lambda _: self._save_settings())
+        _ = self.overlap_scale.bind("<ButtonRelease-1>", lambda _: self._on_common_param_changed())
 
         self.lbl_quality = ttk.Label(overlap_container, text=t.settings.quality, font=("TkDefaultFont", 8))
         self.lbl_quality.pack(side="left", padx=(0, 4))
@@ -475,7 +502,7 @@ class MainWindow(tk.Tk):
             extra_opts,
             text=t.settings.tta,
             variable=self.tta_var,
-            command=self._save_settings,
+            command=self._on_common_param_changed,
         )
         self.chk_tta.pack(side="left", padx=(0, 12))
 
@@ -490,7 +517,7 @@ class MainWindow(tk.Tk):
             width=4,
         )
         self.batch_combo.pack(side="left", padx=(0, 12))
-        _ = self.batch_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
+        _ = self.batch_combo.bind("<<ComboboxSelected>>", lambda _: self._on_common_param_changed())
 
         self.offline_var = tk.BooleanVar(value=bool(self.settings.offline_mode))
         self.chk_offline = ttk.Checkbutton(
@@ -545,6 +572,18 @@ class MainWindow(tk.Tk):
         _ = clipping_combo.bind("<<ComboboxSelected>>", lambda _: self._save_settings())
 
         _ = self.adv_frame.columnconfigure(3, weight=1)
+
+        # -------------------------------------------------------------
+        # 4b. Per-architecture parameters, presets & export stems
+        # -------------------------------------------------------------
+        self.params_panel = ModelParamsPanel(
+            main_frame,
+            on_values_changed=self._on_model_params_changed,
+            on_preset_selected=self._apply_preset,
+            on_reset=self._reset_model_params,
+            on_export_changed=self._on_export_changed,
+        )
+        self.params_panel.pack(fill="x", pady=(0, 10))
 
         # -------------------------------------------------------------
         # 6. Action Bar & Transform Control (anchored to bottom of main_frame)
@@ -608,6 +647,8 @@ class MainWindow(tk.Tk):
         _ = self.lbl_clipping.config(text=t.settings.clipping_policy)
         _ = self.lbl_speed.config(text=t.settings.speed)
         _ = self.lbl_quality.config(text=t.settings.quality)
+        _ = self.lbl_precision.config(text=t.settings.precision)
+        self.params_panel.refresh_translations()
 
         self.queue_panel.refresh_translations()
         self._update_start_button()
@@ -756,7 +797,12 @@ class MainWindow(tk.Tk):
             self.settings.selected_model,
             cuda_available=self.hardware.cuda_available,
             vram_gb=self.hardware.vram_gb,
+            vram_limit_gb=max(0.0, float(self.settings.vram_limit)),
+            offline_mode=bool(self.settings.offline_mode),
+            settings_manager=self.settings_manager,
+            busy_model_ids=self.queue_manager.busy_model_ids,
             on_models_changed=self._update_model_card,
+            on_benchmark=self._open_benchmark,
         )
         self._open_selector_dlg = dlg
         try:
@@ -775,6 +821,7 @@ class MainWindow(tk.Tk):
                 has_pending = any(j.status == JobStatus.PENDING for j in self.queue_manager.jobs)
                 if not has_pending and self.settings.input_folder and Path(self.settings.input_folder).is_dir():
                     self._scan_folder_into_queue(self.settings.input_folder, clear_existing=True)
+        self._apply_hub_preset(dlg.selected_preset_id)
 
     def _update_architecture_controls(self) -> None:
         """Enables only controls actually supported by the selected model's parameter schema."""
@@ -815,6 +862,8 @@ class MainWindow(tk.Tk):
             self.badge_stems_var.set("")
             self.badge_status_var.set("")
         self._update_architecture_controls()
+        self._refresh_model_params()
+        self._update_precision_options()
 
     # ------------------------------------------------------------------
     # Queue Management & Actions
@@ -828,17 +877,17 @@ class MainWindow(tk.Tk):
             t = get_translations()
             _ = messagebox.showwarning(t.model.frame_title, t.model.err_no_model_selected)
             return False
-        raw_opts = build_raw_options_for_spec(
+        raw_opts = self._effective_options(spec)
+        export_stems, derived = resolve_export_selection(
             spec,
-            chunk_size_preset=self.settings.chunk_size_preset,
-            overlap=int(self.settings.overlap),
-            tta=bool(self.settings.tta),
-            batch_size=int(self.settings.batch_size),
+            self.settings.export_stems_by_model.get(spec.id),
+            self.settings.derived_outputs_by_model.get(spec.id),
         )
         try:
             dev_enum = InferenceDevice(self.settings.device)
         except ValueError:
             dev_enum = InferenceDevice.AUTO
+        precision = coerce_precision(self.settings.precision, self._allowed_precisions(spec))
         try:
             fmt_enum = AudioExportFormat(self.settings.export_format)
         except ValueError:
@@ -863,6 +912,7 @@ class MainWindow(tk.Tk):
             device_policy=DevicePolicy(
                 requested_device=dev_enum,
                 vram_limit_gb=max(0.0, float(self.settings.vram_limit)),
+                precision=precision,
             ),
             artifact_policy=ArtifactPolicy(offline_mode=bool(self.settings.offline_mode)),
             export_policy=ExportPolicy(
@@ -872,8 +922,229 @@ class MainWindow(tk.Tk):
                 clipping_policy=clipping_enum,
             ),
             base_output_dir=base_out,
+            derived_outputs_enabled=derived,
+            export_stems=export_stems,
         )
         return True
+
+    # ------------------------------------------------------------------
+    # Per-architecture parameters, presets, precision, export stems
+    # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Benchmark (M4)
+    # ------------------------------------------------------------------
+
+    def _measured_vram_for(self, model_id: str) -> float | None:
+        spec = self.model_manager.get_model_spec(model_id)
+        gpu = self.hardware.gpu_name if self.hardware.cuda_available else None
+        return self.benchmark_store.measured_vram_gb(
+            model_id,
+            spec_digest=spec.spec_digest() if spec is not None else None,
+            gpu_name=gpu if gpu and gpu != "Unknown" else None,
+        )
+
+    def _queue_busy(self) -> bool:
+        return (
+            self.queue_manager.is_running
+            or self.queue_manager.has_pending_preparations()
+            or any(j.status == JobStatus.PENDING for j in self.queue_manager.jobs)
+        )
+
+    def _benchmark_task(self, spec: ModelSpec) -> BenchmarkTask:
+        try:
+            dev_enum = InferenceDevice(self.settings.device)
+        except ValueError:
+            dev_enum = InferenceDevice.AUTO
+        return BenchmarkTask(
+            spec=spec,
+            raw_options=self._effective_options(spec),
+            device_policy=DevicePolicy(
+                requested_device=dev_enum,
+                vram_limit_gb=max(0.0, float(self.settings.vram_limit)),
+                precision=coerce_precision(self.settings.precision, self._allowed_precisions(spec)),
+            ),
+            artifact_policy=ArtifactPolicy(offline_mode=bool(self.settings.offline_mode)),
+        )
+
+    def _open_benchmark(self, parent: tk.Toplevel, model_ids: list[str]) -> None:
+        specs = [s for s in (self.model_manager.get_model_spec(mid) for mid in model_ids) if s is not None]
+        if not specs:
+            return
+        dlg = BenchmarkDialog(
+            parent,
+            tasks=[self._benchmark_task(s) for s in specs],
+            queue_manager=self.queue_manager,
+            store=self.benchmark_store,
+            is_queue_busy=self._queue_busy,
+            on_finished=self._update_model_card,
+            initial_dir=self.settings.input_folder,
+        )
+        _ = dlg.grab_set()
+        parent.wait_window(dlg)
+
+    def _selected_spec(self) -> ModelSpec | None:
+        mid = self.settings.selected_model
+        return self.model_manager.get_model_spec(mid) if mid else None
+
+    def _saved_overrides(self, spec: ModelSpec) -> dict[str, int | float | bool | str | None]:
+        return dict(self.settings.arch_overrides.get(spec.architecture, {}))
+
+    def _effective_options(self, spec: ModelSpec) -> dict[str, object]:
+        return build_raw_options_for_spec(
+            spec,
+            chunk_size_preset=self.settings.chunk_size_preset,
+            overlap=int(self.settings.overlap),
+            tta=bool(self.settings.tta),
+            batch_size=int(self.settings.batch_size),
+            overrides=self._saved_overrides(spec),
+        )
+
+    def _refresh_model_params(self) -> None:
+        panel = getattr(self, "params_panel", None)
+        if panel is None:
+            return
+        spec = self._selected_spec()
+        if spec is None:
+            panel.set_model(None, {}, export_stems=None, derived_outputs=None)
+            panel.set_preset_indicator(None)
+            return
+        defaults: dict[str, int | float | bool | str | None] = {
+            k: f.default for k, f in spec.parameter_schema.items()
+        }
+        values = apply_option_overrides(spec, defaults, self._saved_overrides(spec))
+        export_stems, derived = resolve_export_selection(
+            spec,
+            self.settings.export_stems_by_model.get(spec.id),
+            self.settings.derived_outputs_by_model.get(spec.id),
+        )
+        panel.set_model(
+            spec,
+            {k: v for k, v in values.items() if v is None or isinstance(v, (int, float, bool, str))},
+            export_stems=export_stems,
+            derived_outputs=derived,
+        )
+        self._update_preset_indicator()
+
+    def _update_preset_indicator(self) -> None:
+        spec = self._selected_spec()
+        if spec is None:
+            return
+        self.params_panel.set_preset_indicator(matching_preset_id(spec, self._effective_options(spec)))
+
+    def _on_common_param_changed(self) -> None:
+        self._save_settings()
+        self._update_preset_indicator()
+
+    def _on_model_params_changed(self) -> None:
+        spec = self._selected_spec()
+        if spec is None:
+            return
+        compact = compact_overrides(spec, self.params_panel.values())
+        if compact:
+            self.settings.arch_overrides[spec.architecture] = compact
+        else:
+            _ = self.settings.arch_overrides.pop(spec.architecture, None)
+        self.settings_manager.save()
+        self._update_preset_indicator()
+
+    def _reset_model_params(self) -> None:
+        spec = self._selected_spec()
+        if spec is None:
+            return
+        _ = self.settings.arch_overrides.pop(spec.architecture, None)
+        self.settings_manager.save()
+        self._refresh_model_params()
+
+    def _apply_preset(self, preset: ModelPresetSpec) -> None:
+        """Applies preset options: shared keys go to the main controls, the rest to arch overrides."""
+        spec = self._selected_spec()
+        if spec is None:
+            return
+        opts = preset.options
+        if "chunk_preset" in opts:
+            token = str(opts["chunk_preset"]).lower()
+            key = next((p.key for p in CHUNK_PRESETS if p.key.lower() == token), "Auto")
+            self.chunk_var.set(get_chunk_preset_label(key))
+        if "roformer_overlap" in opts and isinstance(opts["roformer_overlap"], int):
+            self.overlap_var.set(int(opts["roformer_overlap"]))
+        if "batch_size" in opts and isinstance(opts["batch_size"], int):
+            self.batch_var.set(str(opts["batch_size"]))
+        if "tta" in opts:
+            self.tta_var.set(bool(opts["tta"]))
+        extra = {k: v for k, v in opts.items() if k not in COMMON_CONTROL_KEYS and k in spec.parameter_schema}
+        if extra:
+            merged = {**self.params_panel.values(), **extra}
+            self.params_panel.set_values(merged)
+            compact = compact_overrides(spec, merged)
+            if compact:
+                self.settings.arch_overrides[spec.architecture] = compact
+            else:
+                _ = self.settings.arch_overrides.pop(spec.architecture, None)
+        self._save_settings()
+        self._update_preset_indicator()
+
+    def _apply_hub_preset(self, preset_id: str | None) -> None:
+        if not preset_id:
+            return
+        spec = self._selected_spec()
+        if spec is None:
+            return
+        preset = next((p for p in spec.presets if p.id == preset_id), None)
+        if preset is not None:
+            self._apply_preset(preset)
+
+    def _on_export_changed(self) -> None:
+        spec = self._selected_spec()
+        if spec is None:
+            return
+        stems, derived = self.params_panel.export_selection()
+        if tuple(stems) == spec.stems:
+            _ = self.settings.export_stems_by_model.pop(spec.id, None)
+        else:
+            self.settings.export_stems_by_model[spec.id] = stems
+        default_derived = [d.name for d in spec.derived_outputs if d.default_enabled]
+        if derived == default_derived:
+            _ = self.settings.derived_outputs_by_model.pop(spec.id, None)
+        else:
+            self.settings.derived_outputs_by_model[spec.id] = derived
+        self.settings_manager.save()
+
+    @staticmethod
+    def _precision_display(value: str) -> str:
+        return get_translations().settings.precision_auto if value == "auto" else value.upper()
+
+    def _precision_value(self, display: str) -> str:
+        if display == get_translations().settings.precision_auto:
+            return "auto"
+        token = display.strip().lower()
+        return token if token in ("fp32", "fp16", "bf16") else "auto"
+
+    def _allowed_precisions(self, spec: ModelSpec | None) -> tuple[str, ...]:
+        if spec is None:
+            return ("auto",)
+        return allowed_precisions(spec.backend_id, self.settings.device, cuda_available=self.hardware.cuda_available)
+
+    def _update_precision_options(self) -> None:
+        combo = getattr(self, "precision_combo", None)
+        if combo is None:
+            return
+        allowed = self._allowed_precisions(self._selected_spec())
+        combo["values"] = [self._precision_display(p) for p in allowed]
+        effective = coerce_precision(self.settings.precision, allowed)
+        self.precision_var.set(self._precision_display(effective))
+        if effective != self.settings.precision:
+            # Keep the saved choice (another model/device may support it) but tell the user what will be used.
+            t = get_translations().settings
+            self.params_panel.status_var.set(t.precision_fallback_fmt.format(prec=self.settings.precision.upper()))
+
+    def _on_precision_selected(self) -> None:
+        self.settings.precision = self._precision_value(self.precision_var.get())
+        self.settings_manager.save()
+
+    def _on_device_changed(self) -> None:
+        self._save_settings()
+        self._update_precision_options()
 
     def _on_add_files_clicked(self) -> None:
         t = get_translations()

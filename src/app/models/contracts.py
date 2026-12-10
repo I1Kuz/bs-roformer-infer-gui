@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import ClassVar, Literal, cast
 
 from app.core.validation import (
     ContractValidationError,
@@ -549,8 +549,49 @@ class BenchmarkRecord:
     batch_size: int
     peak_vram_gb: float
     processing_time_sec: float
+    # Optional provenance/telemetry (M4). Serialized only when set so older records keep their exact form.
+    model_id: str | None = None
+    spec_digest: str | None = None
+    gpu_name: str | None = None
+    driver_version: str | None = None
+    torch_version: str | None = None
+    app_version: str | None = None
+    created_at: str | None = None
+    load_time_sec: float | None = None
+    peak_vram_reserved_gb: float | None = None
+    peak_ram_gb: float | None = None
+    options: Mapping[str, int | float | bool | str | None] | None = None
+
+    _OPT_STR: ClassVar[tuple[str, ...]] = (
+        "model_id",
+        "spec_digest",
+        "gpu_name",
+        "driver_version",
+        "torch_version",
+        "app_version",
+        "created_at",
+    )
+    _OPT_FLOAT: ClassVar[tuple[str, ...]] = ("load_time_sec", "peak_vram_reserved_gb", "peak_ram_gb")
 
     def __post_init__(self) -> None:
+        for name in self._OPT_STR:
+            val = getattr(self, name)
+            if val is not None and (not isinstance(val, str) or not val.strip() or len(val) > 256):
+                raise ContractValidationError("INVALID_VALUE", f"benchmark.{name} must be a non-empty short string")
+        for name in self._OPT_FLOAT:
+            val = getattr(self, name)
+            if val is None:
+                continue
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ContractValidationError("INVALID_VALUE", f"benchmark.{name} must be finite and >= 0")
+            object.__setattr__(self, name, float(val))
+        if self.options is not None:
+            clean: dict[str, int | float | bool | str | None] = {}
+            for k, v in cast(Mapping[str, object], self.options).items():
+                if v is not None and not isinstance(v, (int, float, bool, str)):
+                    raise ContractValidationError("INVALID_TYPE", f"benchmark.options[{k}] must be scalar or null")
+                clean[str(k)] = v
+            object.__setattr__(self, "options", MappingProxyType(clean))
         if not math.isfinite(self.duration_sec) or self.duration_sec <= 0.0:
             raise ContractValidationError("INVALID_VALUE", "benchmark.duration_sec must be > 0")
         object.__setattr__(self, "duration_sec", float(self.duration_sec))
@@ -568,7 +609,7 @@ class BenchmarkRecord:
         object.__setattr__(self, "processing_time_sec", float(self.processing_time_sec))
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "preset_id": self.preset_id,
             "device": self.device,
             "precision": self.precision,
@@ -578,6 +619,13 @@ class BenchmarkRecord:
             "peak_vram_gb": self.peak_vram_gb,
             "processing_time_sec": self.processing_time_sec,
         }
+        for name in (*self._OPT_STR, *self._OPT_FLOAT):
+            val: object = getattr(self, name)
+            if val is not None:
+                out[name] = val
+        if self.options is not None:
+            out["options"] = dict(self.options)
+        return out
 
     @classmethod
     def from_dict(cls, raw: object) -> BenchmarkRecord:
@@ -594,11 +642,23 @@ class BenchmarkRecord:
                     "batch_size",
                     "peak_vram_gb",
                     "processing_time_sec",
+                    *cls._OPT_STR,
+                    *cls._OPT_FLOAT,
+                    "options",
                 }
             ),
             "benchmark",
         )
         seg_raw = d.get("segment_sec")
+        opt_str: dict[str, str | None] = {
+            name: None if d.get(name) is None else require_str(d.get(name), f"benchmark.{name}") for name in cls._OPT_STR
+        }
+        opt_float: dict[str, float | None] = {
+            name: None if d.get(name) is None else require_float(d.get(name), f"benchmark.{name}")
+            for name in cls._OPT_FLOAT
+        }
+        options_raw = d.get("options")
+        options = None if options_raw is None else require_dict(options_raw, "benchmark.options")
         return cls(
             preset_id=require_str(d.get("preset_id"), "benchmark.preset_id"),
             device=require_str(d.get("device"), "benchmark.device"),
@@ -608,6 +668,17 @@ class BenchmarkRecord:
             batch_size=require_int(d.get("batch_size"), "benchmark.batch_size"),
             peak_vram_gb=require_float(d.get("peak_vram_gb"), "benchmark.peak_vram_gb"),
             processing_time_sec=require_float(d.get("processing_time_sec"), "benchmark.processing_time_sec"),
+            model_id=opt_str["model_id"],
+            spec_digest=opt_str["spec_digest"],
+            gpu_name=opt_str["gpu_name"],
+            driver_version=opt_str["driver_version"],
+            torch_version=opt_str["torch_version"],
+            app_version=opt_str["app_version"],
+            created_at=opt_str["created_at"],
+            load_time_sec=opt_float["load_time_sec"],
+            peak_vram_reserved_gb=opt_float["peak_vram_reserved_gb"],
+            peak_ram_gb=opt_float["peak_ram_gb"],
+            options=cast(Mapping[str, int | float | bool | str | None], options) if options is not None else None,
         )
 
 
@@ -696,6 +767,7 @@ _MODEL_SPEC_KEYS: frozenset[str] = frozenset(
         "measured_benchmarks",
         "artifacts",
         "legacy_ids",
+        "target_instrument_override",
     }
 )
 
@@ -719,6 +791,9 @@ class ModelSpec:
     measured_benchmarks: tuple[BenchmarkRecord, ...]
     artifacts: tuple[ArtifactSpec, ...]
     legacy_ids: tuple[str, ...] = field(default_factory=tuple)
+    # Inference-relevant: participates in spec_digest, but is serialized only when set so the digest of
+    # every spec without an override stays byte-identical (no schema_version bump, no cache invalidation).
+    target_instrument_override: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -819,6 +894,18 @@ class ModelSpec:
             if legacy == self.id:
                 raise ContractValidationError("INVALID_VALUE", "ModelSpec.legacy_ids must not contain ModelSpec.id")
 
+        if self.target_instrument_override is not None:
+            tio = self.target_instrument_override.strip()
+            if not tio or len(tio) > 64:
+                raise ContractValidationError(
+                    "INVALID_VALUE", "ModelSpec.target_instrument_override must be a non-empty string (<= 64 chars)"
+                )
+            if len(self.stems) != 1:
+                raise ContractValidationError(
+                    "INVALID_VALUE", "ModelSpec.target_instrument_override requires exactly one target stem"
+                )
+            object.__setattr__(self, "target_instrument_override", tio)
+
         if not self.artifacts:
             raise ContractValidationError("INVALID_VALUE", "ModelSpec.artifacts must not be empty")
         seen_filenames_ci: set[str] = set()
@@ -842,7 +929,7 @@ class ModelSpec:
             raise ContractValidationError("MISSING_WEIGHTS_ARTIFACT", "ModelSpec.artifacts must include at least one weights artifact")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "schema_version": self.schema_version,
             "id": self.id,
             "revision": self.revision,
@@ -861,6 +948,9 @@ class ModelSpec:
             "artifacts": [a.to_dict() for a in self.artifacts],
             "legacy_ids": list(self.legacy_ids),
         }
+        if self.target_instrument_override is not None:
+            out["target_instrument_override"] = self.target_instrument_override
+        return out
 
     def spec_digest(self) -> str:
         return sha256_canonical_json(self.to_dict())
@@ -925,6 +1015,9 @@ class ModelSpec:
             raise ContractValidationError("INVALID_TYPE", "ModelSpec.legacy_ids must be a list")
         legacy_ids = tuple(require_str(x, "ModelSpec.legacy_ids[]") for x in cast(list[object], legacy_raw))
 
+        tio_raw = d.get("target_instrument_override")
+        tio = None if tio_raw is None else require_str(tio_raw, "ModelSpec.target_instrument_override")
+
         return cls(
             schema_version=schema_version,
             id=require_str(d.get("id"), "ModelSpec.id"),
@@ -943,4 +1036,5 @@ class ModelSpec:
             measured_benchmarks=benchmarks,
             artifacts=artifacts,
             legacy_ids=legacy_ids,
+            target_instrument_override=tio,
         )

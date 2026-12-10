@@ -24,6 +24,7 @@ from app.models.contracts import (
     ParameterFieldSpec,
     sha256_canonical_json,
 )
+from app.models.overlay import ModelOverlay
 
 _HF_BASE_URL = "https://huggingface.co/pymss-project/pymss-models/resolve/main"
 _MS_BASE_URL = "https://www.modelscope.cn/models/pymss-project/pymss-models/resolve/master"
@@ -263,23 +264,47 @@ def _build_derived_for_stems(stems: tuple[str, ...], primary_cat: str) -> tuple[
     return ()
 
 
+def _catalog_text(item: dict[str, object], key: str, limit: int = 2000) -> str:
+    val = item.get(key)
+    return val.strip()[:limit] if isinstance(val, str) else ""
+
+
+def _resolve_target_override(raw_override: str, stems: tuple[str, ...]) -> str | None:
+    """Returns the override only when it names the single declared target stem (case-insensitive)."""
+    override = raw_override.strip()
+    if not override or len(stems) != 1:
+        return None
+    if override.casefold() != stems[0].casefold():
+        return None
+    return override
+
+
 def load_pymss_catalog(catalog_path: Path | None = None) -> tuple[dict[str, ModelSpec], dict[str, str]]:
     """Loads PyMSS packaged models into validated ModelSpecs + UI category map without importing torch."""
+    specs, ui_categories, _extras = load_pymss_catalog_full(catalog_path)
+    return specs, ui_categories
+
+
+def load_pymss_catalog_full(
+    catalog_path: Path | None = None,
+) -> tuple[dict[str, ModelSpec], dict[str, str], dict[str, ModelOverlay]]:
+    """Like load_pymss_catalog, plus display-only card metadata (author/publish_date/notes) per model id."""
     path = catalog_path if catalog_path is not None else _locate_pymss_catalog_json()
     if path is None or not path.is_file():
-        return {}, {}
+        return {}, {}, {}
 
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        return {}, {}
+        return {}, {}, {}
 
     models_raw = cast(dict[str, object], raw).get("models", [])
     if not isinstance(models_raw, list):
-        return {}, {}
+        return {}, {}, {}
 
     supported_pymss_arches = BACKEND_SUPPORTED_ARCHITECTURES["pymss_engine"]
     specs: dict[str, ModelSpec] = {}
     ui_categories: dict[str, str] = {}
+    extras: dict[str, ModelOverlay] = {}
     used_ids: set[str] = set()
 
     for raw_entry in cast(list[object], models_raw):
@@ -387,8 +412,16 @@ def load_pymss_catalog(catalog_path: Path | None = None) -> tuple[dict[str, Mode
             measured_benchmarks=(),
             artifacts=tuple(artifacts),
             legacy_ids=tuple(aliases),
+            target_instrument_override=_resolve_target_override(
+                _catalog_text(item, "target_instrument_override", 64), stems
+            ),
         )
         specs[spec.id] = spec
         ui_categories[spec.id] = format_pymss_category(primary_cat, secondary_cat)
+        extras[spec.id] = ModelOverlay(
+            author=_catalog_text(item, "author", 200),
+            publish_date=_catalog_text(item, "publish_date", 32),
+            notes=_catalog_text(item, "notes"),
+        )
 
-    return specs, ui_categories
+    return specs, ui_categories, extras

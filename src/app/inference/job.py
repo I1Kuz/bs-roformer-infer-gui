@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
-from app.inference.contracts import ErrorDetail, JobPhase, JobRequestSnapshot, JobResult
+from app.inference.contracts import ErrorDetail, JobPhase, JobRequestSnapshot, JobResult, RuntimeTelemetry
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 
 
@@ -41,6 +41,8 @@ class Job:
     error_detail: ErrorDetail | None = None
     snapshot: JobRequestSnapshot | None = None
     result: JobResult | None = None
+    # Set only when this job triggered a (non cached) model load; used by the benchmark runner.
+    load_telemetry: RuntimeTelemetry | None = None
 
     @property
     def is_terminal(self) -> bool:

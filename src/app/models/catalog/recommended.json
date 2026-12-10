@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "criteria": "Widely used community reference models per task: published SDR on the MVSEP/MSST leaderboards where available, stable download mirrors, and manual listening checks. IDs missing from the current catalog are skipped silently (logged). Maintainer: update together with pymss catalog bumps.",
+  "tasks": {
+    "vocals": [
+      "dynamic.pymss_engine.bs_roformer.model_bs_roformer_ep_317_sdr_12.9755",
+      "dynamic.pymss_engine.mel_band_roformer.kim_melbandroformer",
+      "dynamic.pymss_engine.mel_band_roformer.mel_band_roformer_vocals_becruily",
+      "dynamic.pymss_engine.bs_roformer.bs-roformer-resurrection"
+    ],
+    "instrumental": [
+      "dynamic.pymss_engine.mel_band_roformer.mel_band_roformer_instrumental_becruily",
+      "dynamic.pymss_engine.mel_band_roformer.inst_gaboxfv9",
+      "dynamic.pymss_engine.bs_roformer.bs-roformer-resurrection-inst"
+    ],
+    "karaoke": [
+      "dynamic.pymss_engine.mel_band_roformer.model_mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956",
+      "dynamic.pymss_engine.mel_band_roformer.mel_band_roformer_karaoke_becruily",
+      "dynamic.pymss_engine.bs_roformer.bs_roformer_karaoke_frazer_becruily"
+    ],
+    "multi_stem": [
+      "demucs.htdemucs_ft",
+      "dynamic.pymss_engine.bs_roformer.bs_roformer_4stems_ft"
+    ],
+    "six_stem": [
+      "demucs.htdemucs_6s",
+      "dynamic.pymss_engine.bs_roformer.bs-roformer-sw"
+    ],
+    "de_reverb": [
+      "dynamic.pymss_engine.mel_band_roformer.dereverb_mel_band_roformer_anvuew_sdr_19.1729",
+      "dynamic.pymss_engine.bs_roformer.dereverb_bs_roformer_anvuew_sdr_22.5050"
+    ],
+    "denoise": [
+      "dynamic.pymss_engine.mel_band_roformer.denoise_mel_band_roformer_aufr33_sdr_27.9959",
+      "dynamic.pymss_engine.mel_band_roformer.mel_band_roformer_denoise_debleed_gabox"
+    ],
+    "restoration": [
+      "dynamic.pymss_engine.apollo.apollo_lq_mp3_restoration",
+      "dynamic.pymss_engine.bs_roformer.becruily_delimit"
+    ]
+  }
+}

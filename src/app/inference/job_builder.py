@@ -83,6 +83,60 @@ def normalize_bs_roformer_chunk_preset(raw_preset: str) -> str:
     return "auto"
 
 
+# Options edited through the shared main-window controls (chunk/overlap slider, batch, TTA).
+COMMON_CONTROL_KEYS: frozenset[str] = frozenset({"chunk_preset", "roformer_overlap", "batch_size", "tta"})
+
+
+def apply_option_overrides(
+    spec: ModelSpec,
+    base: Mapping[str, object],
+    overrides: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Applies saved per-architecture overrides; keys unknown to the schema or invalid values are dropped."""
+    out = dict(base)
+    for key, val in (overrides or {}).items():
+        field_spec = spec.parameter_schema.get(key)
+        if field_spec is None:
+            logger.debug("Ignoring override %r unknown to %s", key, spec.id)
+            continue
+        try:
+            out[key] = field_spec.validate_value(val, key)
+        except ContractValidationError as exc:
+            logger.warning("Ignoring invalid saved override %s=%r for %s: %s", key, val, spec.id, exc)
+    return out
+
+
+def parse_option_text(field_spec: ParameterFieldSpec, text: str) -> int | float | bool | str | None:
+    """Parses a UI text value for a schema field ('Auto'/'' → None for nullable fields) and validates it."""
+    token = text.strip()
+    if field_spec.nullable and token.lower() in ("", "auto", "native", "none"):
+        return None
+    value: object
+    if field_spec.type == "int":
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise ContractValidationError("INVALID_PARAMETER_VALUE", f"{token!r} is not an integer") from exc
+    elif field_spec.type == "float":
+        try:
+            value = float(token.replace(",", "."))
+        except ValueError as exc:
+            raise ContractValidationError("INVALID_PARAMETER_VALUE", f"{token!r} is not a number") from exc
+    elif field_spec.type == "bool":
+        value = token.lower() in ("1", "true", "yes", "on")
+    else:
+        value = token
+    return field_spec.validate_value(value, "value")
+
+
+def matching_preset_id(spec: ModelSpec, options: Mapping[str, object]) -> str | None:
+    """Returns the preset whose every option equals the effective options (UI shows 'Custom' otherwise)."""
+    for preset in spec.presets:
+        if all(options.get(k) == v for k, v in preset.options.items()):
+            return preset.id
+    return None
+
+
 def build_raw_options_for_spec(
     spec: ModelSpec,
     *,
@@ -90,8 +144,9 @@ def build_raw_options_for_spec(
     overlap: int = 4,
     tta: bool = False,
     batch_size: int = 1,
+    overrides: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Resolves schema-valid raw options for a ModelSpec from GUI/session controls."""
+    """Resolves schema-valid raw options for a ModelSpec from GUI/session controls + saved arch overrides."""
     schema = spec.parameter_schema
     if spec.backend_id == "pymss_engine" and "chunk_preset" in schema:
         opts: dict[str, object] = {
@@ -102,7 +157,8 @@ def build_raw_options_for_spec(
             opts["batch_size"] = max(1, min(16, int(batch_size)))
         if "tta" in schema:
             opts["tta"] = bool(tta)
-        return opts
+        extra = {k: v for k, v in (overrides or {}).items() if k not in COMMON_CONTROL_KEYS}
+        return apply_option_overrides(spec, opts, extra)
 
     # Prefer balanced preset when available, otherwise fall back to first preset or schema defaults.
     base: dict[str, object]
@@ -112,6 +168,8 @@ def build_raw_options_for_spec(
     else:
         base = {k: field.default for k, field in schema.items()}
 
+    extra = {k: v for k, v in (overrides or {}).items() if k not in COMMON_CONTROL_KEYS}
+    base = apply_option_overrides(spec, base, extra)
     if "batch_size" in schema:
         base["batch_size"] = max(1, min(16, int(batch_size)))
     if "tta" in schema:
@@ -349,6 +407,7 @@ class JobPreparationService:
         base_output_dir: str | Path,
         job_id: str | None = None,
         created_at: str | None = None,
+        export_stems: tuple[str, ...] | None = None,
     ) -> JobRequestSnapshot:
         """Validates spec/options, hashes input_file, and freezes a JobRequestSnapshot."""
         resolved_job_id = job_id or str(uuid.uuid4())
@@ -378,6 +437,7 @@ class JobPreparationService:
                 clipping_policy=ClippingPolicy.WARN_ONLY,
             ),
             base_output_dir=str(Path(base_output_dir)),
+            export_stems=tuple(export_stems) if export_stems is not None else None,
         )
 
     def prepare_snapshot_async(
@@ -393,6 +453,7 @@ class JobPreparationService:
         base_output_dir: str | Path,
         job_id: str | None = None,
         on_done: Callable[[JobRequestSnapshot | None, Exception | None], None] | None = None,
+        export_stems: tuple[str, ...] | None = None,
     ) -> Future[JobRequestSnapshot]:
         """Schedules snapshot preparation in a background thread without blocking the Tk UI."""
         # Copy mutable raw_options eagerly on caller thread so UI changes cannot race.
@@ -409,6 +470,7 @@ class JobPreparationService:
                 export_policy=export_policy,
                 base_output_dir=base_output_dir,
                 job_id=job_id,
+                export_stems=export_stems,
             )
 
         future = self._executor.submit(_run)

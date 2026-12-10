@@ -310,6 +310,7 @@ class AudioPipeline:
             derived_outputs_enabled=snapshot.derived_outputs_enabled,
             export_policy=snapshot.export_policy,
             backend_runtime_version=backend_runtime_version,
+            export_stems=snapshot.export_stems,
         )
 
         base_dir = Path(snapshot.output_policy.base_dir)
@@ -386,7 +387,11 @@ class AudioPipeline:
         # 8. Compute derived_outputs in float32 at native_sample_rate BEFORE final resample / downmix / attenuation / export
         outputs: dict[str, NDArray[np.float32]] = {}
         output_kinds: dict[str, Literal["stem", "derived"]] = {}
+        # Every stem stays in aligned_stems (derived outputs read from it); only exported ones become files.
+        export_set = set(spec.stems) if snapshot.export_stems is None else set(snapshot.export_stems)
         for stem_name in spec.stems:
+            if stem_name not in export_set:
+                continue
             outputs[stem_name] = aligned_stems[stem_name]
             output_kinds[stem_name] = "stem"
 

@@ -64,6 +64,30 @@ class SettingsTranslations:
     quality: str
     help: str
     language: str
+    precision: str
+    precision_auto: str
+    precision_fallback_fmt: str
+    model_params: str
+    preset: str
+    preset_custom: str
+    reset_params: str
+    no_extra_params: str
+    auto_value: str
+    invalid_param_fmt: str
+    export_label: str
+    derived_suffix: str
+    export_required_note: str
+    export_nothing_selected: str
+    param_segment_sec: str
+    param_demucs_overlap: str
+    param_shifts: str
+    param_seed: str
+    param_window_size: str
+    param_aggression: str
+    param_chunk_samples: str
+    param_mdx_overlap: str
+    param_scnet_overlap: str
+    param_overlap_steps: str
 
 
 @final
@@ -167,6 +191,86 @@ class ModelDialogTranslations:
     confirm_remove_body: str
     btn_select: str
     btn_cancel: str
+    arch_label: str
+    only_recommended: str
+    only_favorites: str
+    col_fav: str
+    mirror_label: str
+    mirror_auto: str
+    btn_clean_partials: str
+    btn_clean_orphans: str
+    btn_favorite: str
+    btn_unfavorite: str
+    btn_verify: str
+    btn_cancel_verify: str
+    btn_edit_local: str
+    preset_label: str
+    detail_author_fmt: str
+    detail_published_fmt: str
+    detail_notes_fmt: str
+    detail_description_fmt: str
+    detail_recommended_fmt: str
+    detail_vram_estimate_fmt: str
+    detail_vram_measured_fmt: str
+    vram_source_estimate: str
+    vram_source_measured: str
+    detail_vram_hint: str
+    task_vocals: str
+    task_instrumental: str
+    task_karaoke: str
+    task_multi_stem: str
+    task_six_stem: str
+    task_de_reverb: str
+    task_denoise: str
+    task_restoration: str
+    status_queue_fmt: str
+    status_verifying_fmt: str
+    verify_title: str
+    verify_ok_fmt: str
+    verify_unverifiable_fmt: str
+    verify_corrupted_fmt: str
+    verify_partial_fmt: str
+    verify_missing_fmt: str
+    verify_redownload_prompt: str
+    verify_cancelled: str
+    verify_err_title: str
+    status_model_busy: str
+    status_offline_no_download: str
+    clean_partials_done_fmt: str
+    clean_orphans_none: str
+    confirm_orphans_title: str
+    confirm_orphans_body: str
+    clean_orphans_done_fmt: str
+    disk_space_err_title: str
+    edit_local_title: str
+    edit_name_label: str
+    edit_description_label: str
+    btn_save: str
+    btn_benchmark: str
+    bench_title: str
+    bench_input_label: str
+    bench_browse: str
+    bench_warmup: str
+    bench_run: str
+    bench_cancel: str
+    bench_close: str
+    bench_col_model: str
+    bench_col_device: str
+    bench_col_time: str
+    bench_col_rtf: str
+    bench_col_vram: str
+    bench_col_ram: str
+    bench_col_load: str
+    bench_col_status: str
+    bench_status_fmt: str
+    bench_stage_warmup: str
+    bench_stage_measure: str
+    bench_done: str
+    bench_cancelled: str
+    bench_queue_busy: str
+    bench_need_input: str
+    bench_ok: str
+    bench_note: str
 
 
 @final
@@ -187,6 +291,13 @@ class LocalImportDialogTranslations:
     err_no_weights: str
     err_rejected_title: str
     err_failed_title: str
+    btn_match_config: str
+    match_running_fmt: str
+    match_found_fmt: str
+    match_none: str
+    match_offline: str
+    match_need_weights: str
+    config_autofilled_fmt: str
 
 
 @final
@@ -370,6 +481,30 @@ _EN_TRANSLATIONS = AppTranslations(
         quality="Quality",
         help="Help",
         language="Language:",
+        precision='Precision:',
+        precision_auto='Auto',
+        precision_fallback_fmt='Precision {prec} is not available for this model/device; using Auto.',
+        model_params='Model Parameters',
+        preset='Preset:',
+        preset_custom='Custom',
+        reset_params='Reset',
+        no_extra_params='No extra parameters for this model.',
+        auto_value='Auto',
+        invalid_param_fmt='Invalid value for {name}: {error}',
+        export_label='Export:',
+        derived_suffix='(derived)',
+        export_required_note='(computed for derived output)',
+        export_nothing_selected='Select at least one stem or derived output to export.',
+        param_segment_sec='Segment (s)',
+        param_demucs_overlap='Overlap',
+        param_shifts='Shifts',
+        param_seed='Seed (empty = random)',
+        param_window_size='Window size',
+        param_aggression='Aggression',
+        param_chunk_samples='Chunk (samples)',
+        param_mdx_overlap='Overlap steps',
+        param_scnet_overlap='Overlap steps',
+        param_overlap_steps='Overlap steps',
     ),
     queue=QueueTranslations(
         frame_title="Processing Queue",
@@ -462,6 +597,86 @@ _EN_TRANSLATIONS = AppTranslations(
         btn_remove_local="Remove Local",
         confirm_remove_title="Remove Local Model",
         confirm_remove_body="Remove local model '{name}' from registry? Original user files will not be deleted.",
+        arch_label='Arch:',
+        only_recommended='Recommended',
+        only_favorites='Favorites',
+        col_fav='★',
+        mirror_label='Mirror:',
+        mirror_auto='Auto',
+        btn_clean_partials='Clean Partial',
+        btn_clean_orphans='Clean Unused',
+        btn_favorite='★ Favorite',
+        btn_unfavorite='☆ Unfavorite',
+        btn_verify='Verify',
+        btn_cancel_verify='Cancel Verify',
+        btn_edit_local='Edit Local...',
+        btn_benchmark='Benchmark...',
+        bench_title='Model Benchmark',
+        bench_input_label='Test audio:',
+        bench_browse='Browse...',
+        bench_warmup='Warmup run (recommended)',
+        bench_run='Run',
+        bench_cancel='Stop',
+        bench_close='Close',
+        bench_col_model='Model',
+        bench_col_device='Device / precision',
+        bench_col_time='Time, s',
+        bench_col_rtf='Speed (x realtime)',
+        bench_col_vram='Peak VRAM, GB',
+        bench_col_ram='Peak RAM, GB',
+        bench_col_load='Load, s',
+        bench_col_status='Status',
+        bench_status_fmt='{idx}/{total}  {model}: {stage}',
+        bench_stage_warmup='warmup',
+        bench_stage_measure='measuring',
+        bench_done='Benchmark finished.',
+        bench_cancelled='Benchmark stopped.',
+        bench_queue_busy='The processing queue is busy. Wait for it to finish before benchmarking.',
+        bench_need_input='Choose a test audio file (30-60 s is enough).',
+        bench_ok='OK',
+        bench_note='Outputs go to a temporary folder and are deleted afterwards. Measured VRAM is used for compatibility checks.',
+        preset_label='Preset:',
+        detail_author_fmt='Author: {author}',
+        detail_published_fmt='Published: {date}',
+        detail_notes_fmt='Notes: {notes}',
+        detail_description_fmt='Description: {text}',
+        detail_recommended_fmt='Recommended for: {tasks}',
+        detail_vram_estimate_fmt='VRAM: ~{need:.1f} GB needed (estimate for {basis}); available {have:.1f} GB',
+        detail_vram_measured_fmt='VRAM: {need:.1f} GB peak (measured on this GPU); available {have:.1f} GB',
+        vram_source_estimate='estimate',
+        vram_source_measured='measured',
+        detail_vram_hint='Tip: lower chunk size / batch or use FP16 precision.',
+        task_vocals='Vocals',
+        task_instrumental='Instrumental',
+        task_karaoke='Karaoke',
+        task_multi_stem='4-Stem',
+        task_six_stem='6-Stem',
+        task_de_reverb='De-Reverb',
+        task_denoise='De-Bleed / Denoise',
+        task_restoration='Restoration',
+        status_queue_fmt='Download queue: {count} waiting',
+        status_verifying_fmt='Verifying {name}: {detail}',
+        verify_title='Integrity Check',
+        verify_ok_fmt='{name}: OK — all files match their SHA-256.',
+        verify_unverifiable_fmt='{name}: weights OK (SHA-256). Some files have no catalog checksum and were checked by size/format only:\n{details}',
+        verify_corrupted_fmt='{name}: CORRUPTED\n{details}',
+        verify_partial_fmt='{name}: PARTIAL — some files are missing:\n{details}',
+        verify_missing_fmt='{name}: not downloaded.',
+        verify_redownload_prompt='Delete the damaged files and download the model again?',
+        verify_cancelled='Integrity check cancelled.',
+        verify_err_title='Integrity Check Failed',
+        status_model_busy='This model is used by the processing queue; delete/verify are disabled until it finishes.',
+        status_offline_no_download='Offline mode: downloads are disabled.',
+        clean_partials_done_fmt='Removed {count} unfinished downloads ({size} freed).',
+        clean_orphans_none='No unused cache folders found.',
+        confirm_orphans_title='Clean Unused Cache',
+        confirm_orphans_body='Delete {count} cache folders not used by any current model ({size})?\n\n{items}',
+        clean_orphans_done_fmt='Removed unused cache ({size} freed).',
+        disk_space_err_title='Not Enough Disk Space',
+        edit_local_title='Edit Local Model',
+        edit_name_label='Display Name:',
+        edit_description_label='Description:',
+        btn_save='Save',
         btn_select="Select",
         btn_cancel="Cancel",
     ),
@@ -480,6 +695,13 @@ _EN_TRANSLATIONS = AppTranslations(
         btn_cancel="Cancel",
         err_no_weights="Please select a weights checkpoint file.",
         err_rejected_title="Import Rejected",
+        btn_match_config='Match PyMSS Config...',
+        match_running_fmt='Checking catalog config {index}/{total}: {name}',
+        match_found_fmt="Compatible config found (from '{name}').",
+        match_none='No catalog config loads this checkpoint (keys/shapes differ). Provide the YAML manually.',
+        match_offline='Offline mode: config matching needs network access.',
+        match_need_weights='Select a weights file first.',
+        config_autofilled_fmt='Config found next to weights: {name}',
         err_failed_title="Import Failed",
     ),
     help_dialog=HelpDialogTranslations(
@@ -648,6 +870,30 @@ _UK_TRANSLATIONS = AppTranslations(
         quality="Якість",
         help="Довідка",
         language="Мова:",
+        precision='Точність:',
+        precision_auto='Авто',
+        precision_fallback_fmt='Точність {prec} недоступна для цієї моделі/пристрою; використовується Авто.',
+        model_params='Параметри моделі',
+        preset='Пресет:',
+        preset_custom='Власний',
+        reset_params='Скинути',
+        no_extra_params='Для цієї моделі немає додаткових параметрів.',
+        auto_value='Авто',
+        invalid_param_fmt='Неприпустиме значення {name}: {error}',
+        export_label='Експорт:',
+        derived_suffix='(похідна)',
+        export_required_note='(обчислюється для похідної)',
+        export_nothing_selected='Оберіть хоча б одну доріжку або похідну для експорту.',
+        param_segment_sec='Сегмент (с)',
+        param_demucs_overlap='Перекриття',
+        param_shifts='Зсуви (shifts)',
+        param_seed='Seed (порожньо = випадковий)',
+        param_window_size='Розмір вікна',
+        param_aggression='Агресивність',
+        param_chunk_samples='Chunk (семпли)',
+        param_mdx_overlap='Кроки перекриття',
+        param_scnet_overlap='Кроки перекриття',
+        param_overlap_steps='Кроки перекриття',
     ),
     queue=QueueTranslations(
         frame_title="Черга обробки",
@@ -740,6 +986,86 @@ _UK_TRANSLATIONS = AppTranslations(
         btn_remove_local="Видалити локальну",
         confirm_remove_title="Видалити локальну модель",
         confirm_remove_body="Видалити локальну модель '{name}' з реєстру? Ваші початкові файли не буде видалено.",
+        arch_label='Архітектура:',
+        only_recommended='Рекомендовані',
+        only_favorites='Обрані',
+        col_fav='★',
+        mirror_label='Дзеркало:',
+        mirror_auto='Авто',
+        btn_clean_partials='Очистити незавершені',
+        btn_clean_orphans='Очистити невикористане',
+        btn_favorite='★ В обрані',
+        btn_unfavorite='☆ Прибрати з обраних',
+        btn_verify='Перевірити',
+        btn_cancel_verify='Скасувати перевірку',
+        btn_edit_local='Редагувати...',
+        btn_benchmark='Бенчмарк...',
+        bench_title='Бенчмарк моделей',
+        bench_input_label='Тестове аудіо:',
+        bench_browse='Огляд...',
+        bench_warmup='Прогрівальний запуск (рекомендовано)',
+        bench_run='Запустити',
+        bench_cancel='Зупинити',
+        bench_close='Закрити',
+        bench_col_model='Модель',
+        bench_col_device='Пристрій / точність',
+        bench_col_time='Час, с',
+        bench_col_rtf='Швидкість (x реального часу)',
+        bench_col_vram='Пік VRAM, ГБ',
+        bench_col_ram='Пік RAM, ГБ',
+        bench_col_load='Завантаження, с',
+        bench_col_status='Статус',
+        bench_status_fmt='{idx}/{total}  {model}: {stage}',
+        bench_stage_warmup='прогрів',
+        bench_stage_measure='вимірювання',
+        bench_done='Бенчмарк завершено.',
+        bench_cancelled='Бенчмарк зупинено.',
+        bench_queue_busy='Черга обробки зайнята. Дочекайтеся завершення перед бенчмарком.',
+        bench_need_input='Оберіть тестовий аудіофайл (30–60 с достатньо).',
+        bench_ok='OK',
+        bench_note='Результати пишуться в тимчасову теку й видаляються. Виміряна VRAM використовується для перевірки сумісності.',
+        preset_label='Пресет:',
+        detail_author_fmt='Автор: {author}',
+        detail_published_fmt='Опубліковано: {date}',
+        detail_notes_fmt='Примітки: {notes}',
+        detail_description_fmt='Опис: {text}',
+        detail_recommended_fmt='Рекомендовано для: {tasks}',
+        detail_vram_estimate_fmt='VRAM: ~{need:.1f} ГБ потрібно (оцінка для {basis}); доступно {have:.1f} ГБ',
+        detail_vram_measured_fmt='VRAM: пік {need:.1f} ГБ (виміряно на цьому GPU); доступно {have:.1f} ГБ',
+        vram_source_estimate='оцінка',
+        vram_source_measured='виміряно',
+        detail_vram_hint='Порада: зменште chunk / batch або оберіть точність FP16.',
+        task_vocals='Вокал',
+        task_instrumental='Інструментал',
+        task_karaoke='Караоке',
+        task_multi_stem='4 доріжки',
+        task_six_stem='6 доріжок',
+        task_de_reverb='Видалення реверберації',
+        task_denoise='Очищення / шумозаглушення',
+        task_restoration='Відновлення',
+        status_queue_fmt='Черга завантажень: {count} в очікуванні',
+        status_verifying_fmt='Перевірка {name}: {detail}',
+        verify_title='Перевірка цілісності',
+        verify_ok_fmt='{name}: OK — усі файли збігаються з SHA-256.',
+        verify_unverifiable_fmt='{name}: ваги OK (SHA-256). Деякі файли не мають контрольної суми в каталозі й перевірені лише за розміром/форматом:\n{details}',
+        verify_corrupted_fmt='{name}: ПОШКОДЖЕНО\n{details}',
+        verify_partial_fmt='{name}: НЕПОВНА — деяких файлів бракує:\n{details}',
+        verify_missing_fmt='{name}: не завантажено.',
+        verify_redownload_prompt='Видалити пошкоджені файли й завантажити модель знову?',
+        verify_cancelled='Перевірку скасовано.',
+        verify_err_title='Помилка перевірки',
+        status_model_busy='Модель використовується чергою обробки; видалення/перевірка недоступні до завершення.',
+        status_offline_no_download='Офлайн-режим: завантаження вимкнено.',
+        clean_partials_done_fmt='Видалено {count} незавершених завантажень (звільнено {size}).',
+        clean_orphans_none='Невикористаних папок кешу не знайдено.',
+        confirm_orphans_title='Очищення невикористаного кешу',
+        confirm_orphans_body='Видалити {count} папок кешу, які не використовує жодна поточна модель ({size})?\n\n{items}',
+        clean_orphans_done_fmt='Невикористаний кеш видалено (звільнено {size}).',
+        disk_space_err_title='Недостатньо місця на диску',
+        edit_local_title='Редагування локальної моделі',
+        edit_name_label='Назва:',
+        edit_description_label='Опис:',
+        btn_save='Зберегти',
         btn_select="Обрати",
         btn_cancel="Скасувати",
     ),
@@ -758,6 +1084,13 @@ _UK_TRANSLATIONS = AppTranslations(
         btn_cancel="Скасувати",
         err_no_weights="Будь ласка, оберіть файл ваг моделі.",
         err_rejected_title="Імпорт відхилено",
+        btn_match_config='Підібрати конфіг PyMSS...',
+        match_running_fmt='Перевірка конфігу {index}/{total}: {name}',
+        match_found_fmt="Знайдено сумісний конфіг (з '{name}').",
+        match_none='Жоден конфіг каталогу не підходить до чекпоїнта (ключі/форми не збігаються). Вкажіть YAML вручну.',
+        match_offline='Офлайн-режим: підбір конфігу потребує мережі.',
+        match_need_weights='Спочатку оберіть файл ваг.',
+        config_autofilled_fmt='Знайдено конфіг поруч із вагами: {name}',
         err_failed_title="Помилка імпорту",
     ),
     help_dialog=HelpDialogTranslations(

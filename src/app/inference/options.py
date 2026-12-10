@@ -139,14 +139,36 @@ def validate_load_options(
 def extract_load_options(
     spec: ModelSpec,
     model_options: Mapping[str, object],
+    *,
+    precision: str = "auto",
 ) -> MappingProxyType[str, int | float | bool | str | None]:
-    """Extracts and validates load-scoped options (runtime load defaults + requires_reload params)."""
+    """Extracts and validates load-scoped options (runtime load defaults + requires_reload params + precision)."""
     raw_reload: dict[str, object] = {
         key: model_options[key]
         for key, field_spec in spec.parameter_schema.items()
         if field_spec.requires_reload and key in model_options
     }
+    if precision != "auto":
+        raw_reload["precision"] = precision
     return validate_load_options(spec, raw_reload)
+
+
+def allowed_precisions(backend_id: str, device: str, *, cuda_available: bool) -> tuple[str, ...]:
+    """Precisions the backend can honour on the device ('auto' first). CPU → auto/fp32 only;
+    pymss CUDA autocast supports fp16/fp32 (no bf16); Demucs supports bf16 when the GPU does."""
+    dev = device.strip().lower()
+    on_cpu = dev == "cpu" or (dev in ("auto", "") and not cuda_available) or (dev.startswith("cuda") and not cuda_available)
+    if on_cpu:
+        return ("auto", "fp32")
+    if backend_id == "pymss_engine":
+        return ("auto", "fp16", "fp32")
+    if backend_id == "demucs_infer":
+        return ("auto", "fp32", "fp16", "bf16")
+    return ("auto", "fp32")
+
+
+def coerce_precision(requested: str, allowed: tuple[str, ...]) -> str:
+    return requested if requested in allowed else "auto"
 
 
 def get_supported_option_keys(architecture: str) -> frozenset[str]:

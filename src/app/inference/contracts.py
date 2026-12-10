@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import ClassVar, Literal, cast
 
 from app.core.validation import (
     ContractValidationError,
@@ -98,28 +98,37 @@ class InputFingerprint:
 class DevicePolicy:
     requested_device: InferenceDevice
     vram_limit_gb: float = 0.0
+    # Requested compute precision; adapters resolve "auto" per backend/device. Serialized only when not "auto"
+    # so existing snapshots/protocol payloads stay byte-identical.
+    precision: str = "auto"
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.vram_limit_gb) or self.vram_limit_gb < 0.0:
             raise ContractValidationError("INVALID_VALUE", "device_policy.vram_limit_gb must be finite and >= 0")
+        if self.precision not in PRECISION_VALUES:
+            raise ContractValidationError("INVALID_VALUE", f"device_policy.precision must be one of {PRECISION_VALUES}")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "requested_device": self.requested_device.value,
             "vram_limit_gb": self.vram_limit_gb,
         }
+        if self.precision != "auto":
+            out["precision"] = self.precision
+        return out
 
     @classmethod
     def from_dict(cls, raw: object) -> DevicePolicy:
         d = require_dict(raw, "device_policy")
-        reject_unknown_keys(d, frozenset({"requested_device", "vram_limit_gb"}), "device_policy")
+        reject_unknown_keys(d, frozenset({"requested_device", "vram_limit_gb", "precision"}), "device_policy")
         dev_str = require_str(d.get("requested_device"), "device_policy.requested_device")
         try:
             dev = InferenceDevice(dev_str)
         except ValueError as exc:
             raise ContractValidationError("INVALID_VALUE", f"Invalid requested_device: {dev_str!r}") from exc
         vram = require_float(d.get("vram_limit_gb", 0.0), "device_policy.vram_limit_gb")
-        return cls(requested_device=dev, vram_limit_gb=vram)
+        precision = require_str(d.get("precision", "auto"), "device_policy.precision")
+        return cls(requested_device=dev, vram_limit_gb=vram, precision=precision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +243,28 @@ class OutputPolicy:
         )
 
 
+PRECISION_VALUES: tuple[str, ...] = ("auto", "fp32", "fp16", "bf16")
+
+
+def validate_export_stems(
+    spec: ModelSpec,
+    export_stems: tuple[str, ...],
+    derived_outputs_enabled: tuple[str, ...],
+) -> tuple[str, ...] | None:
+    """Normalizes an export subset to spec order; returns None when it equals all stems (= default request)."""
+    if len(set(export_stems)) != len(export_stems):
+        raise ContractValidationError("INVALID_EXPORT_STEMS", "export_stems must not contain duplicates")
+    unknown = set(export_stems) - set(spec.stems)
+    if unknown:
+        raise ContractValidationError("INVALID_EXPORT_STEMS", f"Unknown export stem(s): {sorted(unknown)}")
+    if not export_stems and not derived_outputs_enabled:
+        raise ContractValidationError(
+            "INVALID_EXPORT_STEMS", "Nothing to export: select at least one stem or derived output"
+        )
+    ordered = tuple(s for s in spec.stems if s in export_stems)
+    return None if ordered == spec.stems else ordered
+
+
 def compute_request_digest(
     *,
     input_fingerprint: InputFingerprint,
@@ -244,8 +275,9 @@ def compute_request_digest(
     derived_outputs_enabled: tuple[str, ...],
     export_policy: ExportPolicy,
     audio_pipeline_version: str = AUDIO_PIPELINE_VERSION,
+    export_stems: tuple[str, ...] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, object] = {
         "input_fingerprint": input_fingerprint.to_dict(),
         "model_id": model_id,
         "revision": revision,
@@ -257,6 +289,9 @@ def compute_request_digest(
         "clipping_policy": export_policy.clipping_policy.value,
         "audio_pipeline_version": audio_pipeline_version,
     }
+    # Only present when the user restricted exported stems, keeping digests of default requests unchanged.
+    if export_stems is not None:
+        payload["export_stems"] = sorted(export_stems)
     return sha256_canonical_json(payload)
 
 
@@ -274,8 +309,9 @@ def compute_result_compat_digest(
     export_policy: ExportPolicy,
     backend_runtime_version: str,
     audio_pipeline_version: str = AUDIO_PIPELINE_VERSION,
+    export_stems: tuple[str, ...] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, object] = {
         "input_fingerprint": input_fingerprint.to_dict(),
         "model_id": model_id,
         "revision": revision,
@@ -291,6 +327,9 @@ def compute_result_compat_digest(
         "audio_pipeline_version": audio_pipeline_version,
         "backend_runtime_version": backend_runtime_version,
     }
+    # Strict equality: a result with more stems is NOT reused for a request of a subset (and vice versa).
+    if export_stems is not None:
+        payload["export_stems"] = sorted(export_stems)
     return sha256_canonical_json(payload)
 
 
@@ -310,6 +349,7 @@ _SNAPSHOT_KEYS: frozenset[str] = frozenset(
         "export_policy",
         "output_policy",
         "request_digest",
+        "export_stems",
     }
 )
 
@@ -330,6 +370,9 @@ class JobRequestSnapshot:
     export_policy: ExportPolicy
     output_policy: OutputPolicy
     request_digest: str
+    # None = export every model stem. Otherwise the subset of spec.stems written to disk; stems that feed an
+    # enabled derived output are still computed (and used) even when not exported.
+    export_stems: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
@@ -337,6 +380,9 @@ class JobRequestSnapshot:
                 "UNSUPPORTED_SCHEMA_VERSION",
                 f"Unsupported JobRequestSnapshot schema_version={self.schema_version}",
             )
+        if self.export_stems is not None:
+            normalized = validate_export_stems(self.model_spec_snapshot, self.export_stems, self.derived_outputs_enabled)
+            object.__setattr__(self, "export_stems", normalized)
         if not _UUID_OR_ID_RE.fullmatch(self.job_id):
             raise ContractValidationError("INVALID_IDENTIFIER", f"Invalid job_id: {self.job_id!r}")
         if not self.created_at.strip():
@@ -380,6 +426,7 @@ class JobRequestSnapshot:
             model_options=validated_opts,
             derived_outputs_enabled=self.derived_outputs_enabled,
             export_policy=self.export_policy,
+            export_stems=self.export_stems,
         )
         if self.request_digest != expected_req_digest:
             raise ContractValidationError(
@@ -402,10 +449,16 @@ class JobRequestSnapshot:
         artifact_policy: ArtifactPolicy,
         export_policy: ExportPolicy,
         base_output_dir: str,
+        export_stems: tuple[str, ...] | None = None,
     ) -> JobRequestSnapshot:
         spec_digest = model_spec.spec_digest()
         validated_opts = validate_model_options(model_spec, raw_options)
         output_policy = OutputPolicy.build(base_output_dir, input_file, job_id)
+        norm_export = (
+            None
+            if export_stems is None
+            else validate_export_stems(model_spec, export_stems, derived_outputs_enabled)
+        )
         req_digest = compute_request_digest(
             input_fingerprint=input_fingerprint,
             model_id=model_spec.id,
@@ -414,6 +467,7 @@ class JobRequestSnapshot:
             model_options=validated_opts,
             derived_outputs_enabled=derived_outputs_enabled,
             export_policy=export_policy,
+            export_stems=norm_export,
         )
         return cls(
             schema_version=SCHEMA_VERSION,
@@ -430,10 +484,11 @@ class JobRequestSnapshot:
             export_policy=export_policy,
             output_policy=output_policy,
             request_digest=req_digest,
+            export_stems=norm_export,
         )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "schema_version": self.schema_version,
             "job_id": self.job_id,
             "created_at": self.created_at,
@@ -449,6 +504,9 @@ class JobRequestSnapshot:
             "output_policy": self.output_policy.to_dict(),
             "request_digest": self.request_digest,
         }
+        if self.export_stems is not None:
+            out["export_stems"] = list(self.export_stems)
+        return out
 
     @classmethod
     def from_dict(cls, raw: object) -> JobRequestSnapshot:
@@ -472,6 +530,13 @@ class JobRequestSnapshot:
             raise ContractValidationError("INVALID_TYPE", "derived_outputs_enabled must be a list")
         derived = tuple(require_str(x, "derived_outputs_enabled[]") for x in cast(list[object], derived_raw))
 
+        export_raw = d.get("export_stems")
+        export_stems: tuple[str, ...] | None = None
+        if export_raw is not None:
+            if not isinstance(export_raw, list):
+                raise ContractValidationError("INVALID_TYPE", "export_stems must be a list or null")
+            export_stems = tuple(require_str(x, "export_stems[]") for x in cast(list[object], export_raw))
+
         return cls(
             schema_version=schema_version,
             job_id=require_str(d.get("job_id"), "JobRequestSnapshot.job_id"),
@@ -487,6 +552,7 @@ class JobRequestSnapshot:
             export_policy=ExportPolicy.from_dict(d.get("export_policy")),
             output_policy=OutputPolicy.from_dict(d.get("output_policy")),
             request_digest=require_str(d.get("request_digest"), "JobRequestSnapshot.request_digest"),
+            export_stems=export_stems,
         )
 
 
@@ -563,6 +629,72 @@ class ExportedFileInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class RuntimeTelemetry:
+    """Optional worker measurements (benchmark / measured VRAM). Every field may be missing on a given host."""
+
+    load_time_sec: float | None = None
+    processing_time_sec: float | None = None
+    peak_vram_allocated_gb: float | None = None
+    peak_vram_reserved_gb: float | None = None
+    peak_ram_gb: float | None = None
+    gpu_name: str | None = None
+    driver_version: str | None = None
+    torch_version: str | None = None
+
+    _FLOAT_FIELDS: ClassVar[tuple[str, ...]] = (
+        "load_time_sec",
+        "processing_time_sec",
+        "peak_vram_allocated_gb",
+        "peak_vram_reserved_gb",
+        "peak_ram_gb",
+    )
+    _STR_FIELDS: ClassVar[tuple[str, ...]] = ("gpu_name", "driver_version", "torch_version")
+
+    def __post_init__(self) -> None:
+        for name in self._FLOAT_FIELDS:
+            val = getattr(self, name)
+            if val is None:
+                continue
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ContractValidationError("INVALID_VALUE", f"telemetry.{name} must be finite and >= 0")
+            object.__setattr__(self, name, float(val))
+        for name in self._STR_FIELDS:
+            val = getattr(self, name)
+            if val is not None and (not isinstance(val, str) or len(val) > 256):
+                raise ContractValidationError("INVALID_VALUE", f"telemetry.{name} must be a short string")
+
+    def merged(self, other: RuntimeTelemetry | None) -> RuntimeTelemetry:
+        """Fills missing fields from other (e.g. load-time info into an inference result)."""
+        if other is None:
+            return self
+        kwargs = {
+            name: getattr(self, name) if getattr(self, name) is not None else getattr(other, name)
+            for name in (*self._FLOAT_FIELDS, *self._STR_FIELDS)
+        }
+        return RuntimeTelemetry(**kwargs)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            name: getattr(self, name)
+            for name in (*self._FLOAT_FIELDS, *self._STR_FIELDS)
+            if getattr(self, name) is not None
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> RuntimeTelemetry:
+        d = require_dict(raw, "telemetry")
+        reject_unknown_keys(d, frozenset((*cls._FLOAT_FIELDS, *cls._STR_FIELDS)), "telemetry")
+        kwargs: dict[str, object] = {}
+        for name in cls._FLOAT_FIELDS:
+            if d.get(name) is not None:
+                kwargs[name] = require_float(d.get(name), f"telemetry.{name}")
+        for name in cls._STR_FIELDS:
+            if d.get(name) is not None:
+                kwargs[name] = require_str(d.get(name), f"telemetry.{name}")
+        return cls(**kwargs)  # pyright: ignore[reportArgumentType]
+
+
+@dataclass(frozen=True, slots=True)
 class JobResult:
     job_id: str
     status: Literal["Finished"]
@@ -579,6 +711,7 @@ class JobResult:
     created_files: tuple[ExportedFileInfo, ...]
     existing_files: tuple[ExportedFileInfo, ...]
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    telemetry: RuntimeTelemetry | None = None
 
     def __post_init__(self) -> None:
         if not _UUID_OR_ID_RE.fullmatch(self.job_id):
@@ -623,7 +756,7 @@ class JobResult:
         )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "job_id": self.job_id,
             "status": self.status,
             "output_dir": self.output_dir,
@@ -640,6 +773,9 @@ class JobResult:
             "existing_files": [f.to_dict() for f in self.existing_files],
             "warnings": list(self.warnings),
         }
+        if self.telemetry is not None:
+            out["telemetry"] = self.telemetry.to_dict()
+        return out
 
     @classmethod
     def from_dict(cls, raw: object) -> JobResult:
@@ -663,6 +799,7 @@ class JobResult:
                     "created_files",
                     "existing_files",
                     "warnings",
+                    "telemetry",
                 }
             ),
             "JobResult",
@@ -693,6 +830,7 @@ class JobResult:
             created_files=tuple(ExportedFileInfo.from_dict(x) for x in cast(list[object], created_raw)),
             existing_files=tuple(ExportedFileInfo.from_dict(x) for x in cast(list[object], existing_raw)),
             warnings=tuple(require_str(w, "JobResult.warnings[]", non_empty=False) for w in cast(list[object], warnings_raw)),
+            telemetry=None if d.get("telemetry") is None else RuntimeTelemetry.from_dict(d.get("telemetry")),
         )
 
 
@@ -1122,6 +1260,7 @@ class LoadResponseData:
     resolved_device: str
     backend_runtime_version: str
     cache_hit: bool
+    telemetry: RuntimeTelemetry | None = None
 
     def __post_init__(self) -> None:
         _ = validate_model_id(self.model_id)
@@ -1130,7 +1269,7 @@ class LoadResponseData:
             raise ContractValidationError("INVALID_VALUE", "LoadResponseData fields must not be empty")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "model_id": self.model_id,
             "revision": self.revision,
             "backend_id": self.backend_id,
@@ -1138,13 +1277,18 @@ class LoadResponseData:
             "backend_runtime_version": self.backend_runtime_version,
             "cache_hit": self.cache_hit,
         }
+        if self.telemetry is not None:
+            out["telemetry"] = self.telemetry.to_dict()
+        return out
 
     @classmethod
     def from_dict(cls, raw: object) -> LoadResponseData:
         d = require_dict(raw, "LoadResponseData")
         reject_unknown_keys(
             d,
-            frozenset({"model_id", "revision", "backend_id", "resolved_device", "backend_runtime_version", "cache_hit"}),
+            frozenset(
+                {"model_id", "revision", "backend_id", "resolved_device", "backend_runtime_version", "cache_hit", "telemetry"}
+            ),
             "LoadResponseData",
         )
         return cls(
@@ -1154,6 +1298,7 @@ class LoadResponseData:
             resolved_device=require_str(d.get("resolved_device"), "LoadResponseData.resolved_device"),
             backend_runtime_version=require_str(d.get("backend_runtime_version"), "LoadResponseData.backend_runtime_version"),
             cache_hit=require_bool(d.get("cache_hit"), "LoadResponseData.cache_hit"),
+            telemetry=None if d.get("telemetry") is None else RuntimeTelemetry.from_dict(d.get("telemetry")),
         )
 
 

@@ -50,6 +50,7 @@ from app.inference.contracts import (
 )
 from app.inference.options import DemucsOptions, build_typed_options
 from app.inference.protocol import WorkerCommand, WorkerEventType
+from app.inference.telemetry import TelemetryProbe
 
 # Ensure ffmpeg.exe (which sits next to python.exe) is in PATH
 os.environ["PATH"] += os.pathsep + os.path.dirname(sys.executable)
@@ -368,6 +369,8 @@ def _handle_load(
             progress_cb=_on_progress,
         )
 
+        load_probe = TelemetryProbe(resolved_dev_str)
+        load_probe.start()
         adapter = create_adapter(spec.backend_id)
         merged_opts: dict[str, object] = {
             k: payload.load_options.get(k, fs.default)
@@ -385,6 +388,7 @@ def _handle_load(
             precision=str(payload.load_options.get("precision", "auto")),
         )
 
+        load_telemetry = load_probe.finish_load()
         runtime_ver = _get_backend_runtime_version(spec.backend_id)
         session.adapter = adapter
         session.resolved_device = resolved_dev_str
@@ -419,6 +423,7 @@ def _handle_load(
                 resolved_device=resolved_dev_str,
                 backend_runtime_version=runtime_ver,
                 cache_hit=False,
+                telemetry=load_telemetry,
             ).to_dict(),
         )
     except (ArtifactError, AdapterError) as exc:
@@ -532,6 +537,8 @@ def _handle_infer(
                     payload=StageEventPayload(stage=stage, detail=detail).to_dict(),
                 )
 
+        infer_probe = TelemetryProbe(session.resolved_device)
+        infer_probe.start()
         job_result = session.audio_pipeline.run(
             snapshot=snapshot,
             adapter=adapter,
@@ -544,6 +551,8 @@ def _handle_infer(
             progress_cb=_on_progress,
             on_stage=_on_stage,
         )
+        with contextlib.suppress(Exception):
+            job_result = replace(job_result, telemetry=infer_probe.finish_infer())
 
         _emit_event(
             real_stdout,

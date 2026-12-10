@@ -40,6 +40,24 @@ _ALLOWED_CONFIG_SUFFIXES = frozenset({".yaml", ".yml", ".json"})
 _UNSAFE_LOCAL_ARCHES = frozenset({"apollo", "htdemucs", "htdemucs_ft", "htdemucs_6s"})
 
 
+def find_sibling_config(weights_path: Path) -> Path | None:
+    """Finds `<weights>.yaml|.yml` (or `<weights.ext>.yaml`) next to a checkpoint, for auto-fill in the import dialog."""
+    w = Path(weights_path)
+    candidates = (
+        w.with_suffix(".yaml"),
+        w.with_suffix(".yml"),
+        Path(f"{w}.yaml"),
+        Path(f"{w}.yml"),
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 class LocalImportError(RuntimeError):
     """Structured error raised during local model import/validation."""
 
@@ -365,6 +383,17 @@ class LocalModelStore:
         if managed_copy_dir.is_dir() and managed_copy_dir.is_relative_to(self.custom_dir.resolve()):
             shutil.rmtree(managed_copy_dir, ignore_errors=True)
         return True
+
+    def validate_candidate(
+        self,
+        architecture: str,
+        weights_file: Path,
+        cfg_file: Path | None,
+        *,
+        timeout_sec: float = 60.0,
+    ) -> dict[str, object]:
+        """Strict check that weights load into the model built from cfg (keys and tensor shapes must match)."""
+        return self._validate_in_subprocess(architecture, weights_file, cfg_file, timeout_sec=timeout_sec)
 
     def _validate_in_subprocess(
         self,

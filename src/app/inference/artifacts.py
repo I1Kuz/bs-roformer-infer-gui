@@ -7,11 +7,14 @@ import os
 import re
 import shutil
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast, final
 
@@ -32,6 +35,14 @@ from app.models.contracts import (
 logger = get_logger(__name__)
 
 _HASH_CHUNK_BYTES = 1024 * 1024
+# Startup cleanup keeps recent .partial dirs so interrupted downloads can resume via HTTP Range.
+STALE_PARTIAL_AGE_SEC = 7 * 24 * 3600
+DISK_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
+_LOCK_FILE_NAMES = frozenset({".download.lock", ".partial.lock", ".ready.json"})
+
+MirrorPreference = Literal["auto", "huggingface", "modelscope"]
+MIRROR_CHOICES: tuple[MirrorPreference, ...] = ("auto", "huggingface", "modelscope")
+_MIRROR_HOST_TOKENS: dict[str, str] = {"huggingface": "huggingface", "modelscope": "modelscope"}
 
 DownloaderFn = Callable[[Sequence[str], Path, ProgressCallback | None], None]
 
@@ -44,6 +55,57 @@ class ModelStorageDetail:
     location: StorageLocation
     managed_bytes: int
     legacy_path: Path | None = None
+
+
+class IntegrityStatus(StrEnum):
+    OK = "ok"
+    CORRUPTED = "corrupted"
+    PARTIAL = "partial"
+    UNVERIFIABLE = "unverifiable"
+    MISSING = "missing"
+
+
+ArtifactCheckStatus = Literal["ok", "corrupted", "missing", "unverified"]
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactCheck:
+    filename: str
+    role: str
+    status: ArtifactCheckStatus
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityReport:
+    """OK: all hashed artifacts match. UNVERIFIABLE: hashed ones match, some have no SHA-256 (size/parse only).
+    CORRUPTED: hash/size mismatch. PARTIAL: some required artifacts missing. MISSING: nothing on disk."""
+
+    status: IntegrityStatus
+    location: StorageLocation
+    checks: tuple[ArtifactCheck, ...]
+    bytes_hashed: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanCacheEntry:
+    path: Path
+    size_bytes: int
+    label: str
+
+
+def order_urls_by_mirror(urls: Sequence[str], preference: MirrorPreference) -> tuple[str, ...]:
+    """Puts URLs of the preferred mirror first while keeping the others as fallbacks."""
+    token = _MIRROR_HOST_TOKENS.get(preference)
+    if token is None:
+        return tuple(urls)
+    preferred = [u for u in urls if token in urllib.parse.urlparse(u).netloc.lower()]
+    rest = [u for u in urls if u not in preferred]
+    return (*preferred, *rest)
+
+
+def _url_host(url: str) -> str:
+    return urllib.parse.urlparse(url).netloc or url
 
 
 class ArtifactError(RuntimeError):
@@ -101,16 +163,43 @@ def verify_artifact_file(
     return True
 
 
+def compute_file_digest_with_progress(
+    path: Path,
+    *,
+    on_bytes: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, str]:
+    """Like compute_file_digest, reporting hashed bytes and honouring cancellation between chunks."""
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ArtifactError("VERIFY_CANCELLED", "Integrity check cancelled by user", recoverable=True)
+            chunk = fh.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            hasher.update(chunk)
+            if on_bytes is not None:
+                on_bytes(len(chunk))
+    return total, hasher.hexdigest()
+
+
 def _write_stream_to_part(
     chunks: Iterable[bytes],
     total: int,
     dest_part: Path,
     progress_cb: ProgressCallback | None,
     cancel_event: threading.Event | None,
+    *,
+    resume_offset: int = 0,
+    source_label: str = "",
 ) -> None:
-    downloaded = 0
+    downloaded = resume_offset
     last_reported = -1
-    with dest_part.open("wb") as out_f:
+    suffix = f" via {source_label}" if source_label else ""
+    with dest_part.open("ab" if resume_offset > 0 else "wb") as out_f:
         for chunk in chunks:
             if cancel_event is not None and cancel_event.is_set():
                 raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
@@ -124,10 +213,10 @@ def _write_stream_to_part(
                     pct = max(0.0, min(1.0, downloaded / total))
                     mb_done = downloaded / (1024 * 1024)
                     mb_total = total / (1024 * 1024)
-                    progress_cb("downloading", pct, f"{int(pct * 100)}% ({mb_done:.1f} / {mb_total:.1f} MB)")
+                    progress_cb("downloading", pct, f"{int(pct * 100)}% ({mb_done:.1f} / {mb_total:.1f} MB){suffix}")
                 else:
                     mb_done = downloaded / (1024 * 1024)
-                    progress_cb("downloading", 0.0, f"{mb_done:.1f} MB")
+                    progress_cb("downloading", 0.0, f"{mb_done:.1f} MB{suffix}")
         if cancel_event is not None and cancel_event.is_set():
             raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
         out_f.flush()
@@ -165,28 +254,65 @@ def _default_http_downloader(
         if parsed.scheme not in ("http", "https"):
             last_err = ArtifactError("INVALID_DOWNLOAD_URL", f"Unsupported URL scheme: {parsed.scheme!r}", recoverable=False)
             continue
+        # Resume: an existing .part (from an interrupted attempt or a failed mirror) is continued via Range.
+        offset = dest_part.stat().st_size if dest_part.is_file() else 0
+        headers = {"User-Agent": "BSRoFormerStudio/1.0"}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+        host = _url_host(url)
         try:
             if requests is not None:
-                with requests.get(url, stream=True, timeout=60) as resp:
+                with requests.get(url, stream=True, timeout=60, headers=headers) as resp:
+                    if offset > 0 and resp.status_code == 416:
+                        return  # Server says the range is past EOF: .part already holds the whole file.
                     resp.raise_for_status()
-                    total = int(resp.headers.get("content-length") or 0)
-                    _write_stream_to_part(resp.iter_content(chunk_size=65536), total, dest_part, progress_cb, cancel_event)
+                    resumed = offset > 0 and resp.status_code == 206
+                    length = int(resp.headers.get("content-length") or 0)
+                    start = offset if resumed else 0
+                    total = start + length if length > 0 else 0
+                    _write_stream_to_part(
+                        resp.iter_content(chunk_size=65536),
+                        total,
+                        dest_part,
+                        progress_cb,
+                        cancel_event,
+                        resume_offset=start,
+                        source_label=host,
+                    )
             else:
-                req = urllib.request.Request(url, headers={"User-Agent": "BSRoFormerStudio/1.0"})
-                with urllib.request.urlopen(req, timeout=60) as resp:  # scheme restricted to http/https above
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    _write_stream_to_part(_urllib_chunk_iter(resp), total, dest_part, progress_cb, cancel_event)
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    resp_cm = urllib.request.urlopen(req, timeout=60)  # scheme restricted to http/https above
+                except urllib.error.HTTPError as http_exc:
+                    if offset > 0 and http_exc.code == 416:
+                        return
+                    raise
+                with resp_cm as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    resumed = offset > 0 and status == 206
+                    length = int(resp.headers.get("Content-Length") or 0)
+                    start = offset if resumed else 0
+                    total = start + length if length > 0 else 0
+                    _write_stream_to_part(
+                        _urllib_chunk_iter(resp),
+                        total,
+                        dest_part,
+                        progress_cb,
+                        cancel_event,
+                        resume_offset=start,
+                        source_label=host,
+                    )
             return
         except ArtifactError as exc:
-            with contextlib.suppress(OSError):
-                dest_part.unlink(missing_ok=True)
             if exc.code == "DOWNLOAD_CANCELLED":
+                with contextlib.suppress(OSError):
+                    dest_part.unlink(missing_ok=True)
                 raise
             last_err = exc
         except Exception as exc:
+            # Keep the partial bytes: the next mirror (or a later retry) resumes from them.
+            logger.warning("Download from %s failed (%s); trying next mirror if any", host, exc)
             last_err = exc
-            with contextlib.suppress(OSError):
-                dest_part.unlink(missing_ok=True)
 
     raise ArtifactError(
         "ARTIFACT_DOWNLOAD_FAILED",
@@ -230,15 +356,38 @@ class ArtifactStore:
             )
         )
         self._downloader: DownloaderFn = downloader if downloader is not None else _default_http_downloader
-        _ = self.cleanup_orphan_partials()
+        self.mirror_preference: MirrorPreference = "auto"
+        _ = self.cleanup_orphan_partials(min_age_sec=STALE_PARTIAL_AGE_SEC)
 
-    def cleanup_orphan_partials(self) -> int:
-        """Removes abandoned .partial directories whose sibling .partial.lock is not held by a live process."""
+    def set_mirror_preference(self, preference: str) -> None:
+        self.mirror_preference = preference if preference in MIRROR_CHOICES else "auto"
+
+    @staticmethod
+    def _newest_mtime(directory: Path) -> float:
+        newest = 0.0
+        with contextlib.suppress(OSError):
+            newest = directory.stat().st_mtime
+            for entry in directory.rglob("*"):
+                with contextlib.suppress(OSError):
+                    newest = max(newest, entry.stat().st_mtime)
+        return newest
+
+    def partial_download_bytes(self) -> int:
+        """Bytes held by unfinished downloads (.partial dirs)."""
+        if not self.managed_root.is_dir():
+            return 0
+        return sum(self._dir_content_bytes(p) for p in self.managed_root.rglob(".partial") if p.is_dir())
+
+    def cleanup_orphan_partials(self, *, min_age_sec: float = 0.0) -> int:
+        """Removes .partial directories not locked by a live process and untouched for at least min_age_sec."""
         if not self.managed_root.is_dir():
             return 0
         cleaned = 0
+        now = time.time()
         for partial_dir in list(self.managed_root.rglob(".partial")):
             if not partial_dir.is_dir():
+                continue
+            if min_age_sec > 0.0 and now - self._newest_mtime(partial_dir) < min_age_sec:
                 continue
             lock_path = partial_dir.parent / ".partial.lock"
             acquired = False
@@ -444,9 +593,214 @@ class ArtifactStore:
         total = 0
         with contextlib.suppress(OSError):
             for entry in directory.rglob("*"):
-                if entry.is_file() and entry.name not in (".download.lock", ".partial.lock", ".ready.json"):
+                if entry.is_file() and entry.name not in _LOCK_FILE_NAMES:
                     total += entry.stat().st_size
         return total
+
+    def find_orphan_caches(self, known_specs: Iterable[ModelSpec]) -> list[OrphanCacheEntry]:
+        """Managed cache dirs no current spec owns (models dropped from the catalog, superseded revisions,
+        stale local verification copies). Dirs whose download lock is held are skipped."""
+        if not self.managed_root.is_dir():
+            return []
+        specs = list(known_specs)
+        known_revs = {(s.backend_id, s.id, s.revision) for s in specs if s.source != ModelSource.LOCAL}
+        known_models = {(b, m) for b, m, _r in known_revs}
+        known_local_keys = {f"{s.id}__{s.spec_digest()[:16]}" for s in specs if s.source == ModelSource.LOCAL}
+        orphans: list[OrphanCacheEntry] = []
+
+        def _add(path: Path, label: str) -> None:
+            # Only probe lock files that already exist, so scanning never creates files in orphan dirs.
+            for lock_file in path.rglob("*.lock"):
+                with nonblocking_lock(lock_file) as locked:
+                    if not locked:
+                        return
+            size = self._dir_content_bytes(path)
+            orphans.append(OrphanCacheEntry(path=path, size_bytes=size, label=label))
+
+        for backend_dir in sorted(p for p in self.managed_root.iterdir() if p.is_dir()):
+            if backend_dir.name == "local_verified_cache":
+                for cache_dir in sorted(p for p in backend_dir.iterdir() if p.is_dir()):
+                    if cache_dir.name not in known_local_keys:
+                        _add(cache_dir, f"local_verified_cache/{cache_dir.name}")
+                continue
+            for model_dir in sorted(p for p in backend_dir.iterdir() if p.is_dir()):
+                if (backend_dir.name, model_dir.name) not in known_models:
+                    _add(model_dir, f"{backend_dir.name}/{model_dir.name}")
+                    continue
+                for rev_dir in sorted(p for p in model_dir.iterdir() if p.is_dir()):
+                    if (backend_dir.name, model_dir.name, rev_dir.name) not in known_revs:
+                        _add(rev_dir, f"{backend_dir.name}/{model_dir.name}/{rev_dir.name}")
+        return orphans
+
+    def delete_orphan_caches(self, entries: Iterable[OrphanCacheEntry]) -> int:
+        """Deletes the given orphan dirs (must stay inside managed_root); returns freed bytes."""
+        freed = 0
+        for entry in entries:
+            target = entry.path.resolve()
+            if target == self.managed_root or not target.is_relative_to(self.managed_root) or not target.is_dir():
+                continue
+            size = self._dir_content_bytes(target)
+            shutil.rmtree(target, ignore_errors=True)
+            if not target.exists():
+                freed += size
+                parent = target.parent
+                while parent != self.managed_root and parent.is_relative_to(self.managed_root):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+        return freed
+
+    def pending_download_bytes(self, spec: ModelSpec) -> int:
+        """Bytes still to fetch for spec (catalog sizes minus finished files and resumable .part data)."""
+        if spec.source == ModelSource.LOCAL:
+            return 0
+        if self.inspect_storage_detail(spec, verify_sha256=False).weights_state == WeightsState.PRESENT:
+            return 0
+        model_dir = self._safe_model_rev_dir(spec)
+        remaining = 0
+        for art in spec.artifacts:
+            if not art.required or art.size_bytes <= 0:
+                continue
+            target = model_dir / art.filename
+            if target.is_file() and target.stat().st_size == art.size_bytes:
+                continue
+            part = model_dir / ".partial" / f"{art.filename}.part"
+            have = part.stat().st_size if part.is_file() else 0
+            remaining += max(0, art.size_bytes - have)
+        return remaining
+
+    def fetch_small_file(
+        self,
+        urls: Sequence[str],
+        dest: Path,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Downloads an unhashed auxiliary file (e.g. a candidate YAML config) atomically to dest."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(f"{dest.name}.part")
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        ordered = order_urls_by_mirror(urls, self.mirror_preference)
+        if self._downloader is _default_http_downloader:
+            _default_http_downloader(ordered, part, None, cancel_event=cancel_event)
+        else:
+            self._downloader(ordered, part, None)
+        if not part.is_file() or part.stat().st_size == 0:
+            raise ArtifactError("ARTIFACT_DOWNLOAD_FAILED", f"Empty download for {dest.name}", recoverable=True)
+        os.replace(part, dest)
+        return dest
+
+    def free_disk_bytes(self) -> int:
+        self.managed_root.mkdir(parents=True, exist_ok=True)
+        return shutil.disk_usage(self.managed_root).free
+
+    def ensure_disk_space(self, required_bytes: int) -> None:
+        free = self.free_disk_bytes()
+        if required_bytes > 0 and free < required_bytes + DISK_SPACE_MARGIN_BYTES:
+            raise ArtifactError(
+                "INSUFFICIENT_DISK_SPACE",
+                f"Not enough free disk space: need {required_bytes / 1024**3:.2f} GB "
+                f"(+{DISK_SPACE_MARGIN_BYTES / 1024**2:.0f} MB margin), have {free / 1024**3:.2f} GB",
+                recoverable=True,
+            )
+
+    def _locate_for_verify(self, spec: ModelSpec) -> tuple[StorageLocation, dict[str, Path], bool]:
+        """Returns (location, filename->path for files present, has_partial_dir)."""
+        if spec.source == ModelSource.LOCAL:
+            found: dict[str, Path] = {}
+            is_copy = False
+            for art in spec.artifacts:
+                src = self._locate_local_artifact(spec, art)
+                if src is not None and src.is_file():
+                    found[art.filename] = src
+                    is_copy = is_copy or self._is_managed_local_copy(spec, src)
+            return ("local_copy" if is_copy else "local_ref"), found, False
+        model_dir = self._safe_model_rev_dir(spec)
+        managed: dict[str, Path] = {}
+        for art in spec.artifacts:
+            path = self._safe_artifact_path(model_dir, art.filename)
+            if path.is_file():
+                managed[art.filename] = path
+        has_partial = (model_dir / ".partial").is_dir()
+        if managed or has_partial:
+            return "managed", managed, has_partial
+        legacy = self._find_verified_legacy_artifacts(spec)
+        if legacy is not None:
+            return "legacy", legacy, False
+        return "none", {}, False
+
+    def verify_integrity(
+        self,
+        spec: ModelSpec,
+        *,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> IntegrityReport:
+        """Full on-demand check: size + SHA-256 for hashed artifacts; size/YAML parse for unhashed configs."""
+        location, files, has_partial = self._locate_for_verify(spec)
+        required = [a for a in spec.artifacts if a.required]
+        total_bytes = sum(files[a.filename].stat().st_size for a in required if a.filename in files and a.sha256)
+        hashed = 0
+
+        def _on_bytes(n: int) -> None:
+            nonlocal hashed
+            hashed += n
+            if progress_cb is not None and total_bytes > 0:
+                pct = min(1.0, hashed / total_bytes)
+                progress_cb("verifying", pct, f"{int(pct * 100)}% ({hashed / 1024**2:.0f} / {total_bytes / 1024**2:.0f} MB)")
+
+        checks: list[ArtifactCheck] = []
+        for art in required:
+            path = files.get(art.filename)
+            if path is None or not path.is_file():
+                checks.append(ArtifactCheck(art.filename, art.role, "missing"))
+                continue
+            size = path.stat().st_size
+            if size <= 0 or (art.size_bytes > 0 and size != art.size_bytes):
+                checks.append(ArtifactCheck(art.filename, art.role, "corrupted", f"size {size} != {art.size_bytes}"))
+                continue
+            if art.sha256 is not None:
+                _, digest = compute_file_digest_with_progress(path, on_bytes=_on_bytes, cancel_event=cancel_event)
+                if digest != art.sha256:
+                    checks.append(ArtifactCheck(art.filename, art.role, "corrupted", "SHA-256 mismatch"))
+                else:
+                    checks.append(ArtifactCheck(art.filename, art.role, "ok"))
+                continue
+            detail = "no SHA-256 in catalog; size checked"
+            if art.role == "config" and path.suffix.lower() in (".yaml", ".yml"):
+                try:
+                    import yaml
+
+                    class _Loader(yaml.SafeLoader):
+                        pass
+
+                    _Loader.add_constructor(
+                        "tag:yaml.org,2002:python/tuple",
+                        lambda loader, node: tuple(loader.construct_sequence(cast(Any, node))),
+                    )
+                    parsed: object = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)  # SafeLoader + tuple
+                    if not isinstance(parsed, dict):
+                        checks.append(ArtifactCheck(art.filename, art.role, "corrupted", "config is not a YAML mapping"))
+                        continue
+                    detail = "no SHA-256 in catalog; YAML parsed"
+                except Exception as exc:
+                    checks.append(ArtifactCheck(art.filename, art.role, "corrupted", f"YAML parse error: {exc}"))
+                    continue
+            checks.append(ArtifactCheck(art.filename, art.role, "unverified", detail))
+
+        statuses = {c.status for c in checks}
+        if "corrupted" in statuses:
+            status = IntegrityStatus.CORRUPTED
+        elif "missing" in statuses:
+            status = IntegrityStatus.PARTIAL if (statuses - {"missing"} or has_partial) else IntegrityStatus.MISSING
+        elif "unverified" in statuses:
+            status = IntegrityStatus.UNVERIFIABLE
+        else:
+            status = IntegrityStatus.OK
+        return IntegrityReport(status=status, location=location, checks=tuple(checks), bytes_hashed=hashed)
 
     def managed_cache_bytes(self) -> int:
         """Returns total bytes currently stored inside managed artifact_store."""
@@ -722,18 +1076,28 @@ class ArtifactStore:
                         target_path.unlink(missing_ok=True)
 
                 part_path = partial_dir / f"{art.filename}.part"
+                if art.size_bytes > 0 and part_path.is_file() and part_path.stat().st_size > art.size_bytes:
+                    with contextlib.suppress(OSError):
+                        part_path.unlink(missing_ok=True)
+                ordered_urls = order_urls_by_mirror(art.urls, self.mirror_preference)
                 try:
-                    if self._downloader is _default_http_downloader:
-                        _default_http_downloader(art.urls, part_path, progress_cb, cancel_event=cancel_event)
+                    already_complete = (
+                        art.size_bytes > 0 and part_path.is_file() and part_path.stat().st_size == art.size_bytes
+                    )
+                    if already_complete:
+                        pass  # Resumed .part already holds every byte; verified below.
+                    elif self._downloader is _default_http_downloader:
+                        _default_http_downloader(ordered_urls, part_path, progress_cb, cancel_event=cancel_event)
                     else:
-                        self._downloader(art.urls, part_path, progress_cb)
+                        self._downloader(ordered_urls, part_path, progress_cb)
                     if cancel_event is not None and cancel_event.is_set():
                         raise ArtifactError("DOWNLOAD_CANCELLED", "Download cancelled by user", recoverable=True)
                 except ArtifactError as exc:
-                    with contextlib.suppress(OSError):
-                        part_path.unlink(missing_ok=True)
                     if exc.code == "DOWNLOAD_CANCELLED":
+                        with contextlib.suppress(OSError):
+                            part_path.unlink(missing_ok=True)
                         shutil.rmtree(partial_dir, ignore_errors=True)
+                    # Network failures keep .part so the next attempt resumes instead of restarting.
                     raise
                 if not verify_artifact_file(part_path, art, require_sha256=req_sha):
                     with contextlib.suppress(OSError):

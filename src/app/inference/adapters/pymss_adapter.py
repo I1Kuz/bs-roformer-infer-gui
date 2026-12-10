@@ -352,6 +352,9 @@ class PyMSSAdapter:
                     frac = max(0.0, min(1.0, float(done) / float(total)))
                     self._active_cb("separating", frac, str(message))
 
+            sep_kwargs: dict[str, Any] = {}
+            if spec.target_instrument_override is not None:
+                sep_kwargs["target_instrument_override"] = spec.target_instrument_override
             try:
                 sep = MSSeparator(
                     model_type=spec.architecture,
@@ -362,6 +365,7 @@ class PyMSSAdapter:
                     use_tta=bool(getattr(load_options, "tta", False)),
                     progress_callback=_pymss_progress,
                     inference_params=inf_params,
+                    **sep_kwargs,
                 )
             finally:
                 if temp_cfg_path is not None:

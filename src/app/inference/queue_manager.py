@@ -146,6 +146,14 @@ class QueueManager:
         with self._lock:
             return bool(self._pending_prep_futures)
 
+    def busy_model_ids(self) -> set[str]:
+        """Model ids referenced by non-terminal jobs or loaded in the worker session (Hub must not mutate them)."""
+        with self._lock:
+            busy = {j.model_id for j in self.jobs if not j.is_terminal}
+            if self._active_session_key is not None:
+                busy.add(self._active_session_key.model_id)
+            return busy
+
     def tracked_input_files(self) -> set[str]:
         with self._lock:
             return {j.input_file for j in self.jobs} | set(self._preparing_input_files)
@@ -192,6 +200,7 @@ class QueueManager:
         artifact_policy: ArtifactPolicy | None = None,
         export_policy: ExportPolicy | None = None,
         base_output_dir: str | Path,
+        export_stems: tuple[str, ...] | None = None,
     ) -> Future[Job]:
         """Prepares an immutable snapshot in a background thread and enqueues the Job on completion."""
         input_str = str(Path(input_file))
@@ -289,6 +298,7 @@ class QueueManager:
                 model_spec=model_spec,
                 raw_options=frozen_opts,
                 derived_outputs_enabled=derived_outputs_enabled,
+                export_stems=export_stems,
                 device_policy=device_policy,
                 artifact_policy=artifact_policy,
                 export_policy=export_policy,
@@ -423,7 +433,11 @@ class QueueManager:
     def _is_session_reusable_locked(self, snapshot: JobRequestSnapshot, gen_id: int) -> bool:
         if self._active_session_key is None or self._session_gen_id != gen_id:
             return False
-        load_opts = extract_load_options(snapshot.model_spec_snapshot, snapshot.model_options)
+        load_opts = extract_load_options(
+            snapshot.model_spec_snapshot,
+            snapshot.model_options,
+            precision=snapshot.device_policy.precision,
+        )
         req_dev = snapshot.device_policy.requested_device
         if req_dev == InferenceDevice.AUTO:
             device_matches = self._active_requested_device == InferenceDevice.AUTO
@@ -539,7 +553,11 @@ class QueueManager:
                 self._dispatch_infer(next_job.id, gen_id, snapshot)
                 return
 
-            load_opts = extract_load_options(snapshot.model_spec_snapshot, snapshot.model_options)
+            load_opts = extract_load_options(
+                snapshot.model_spec_snapshot,
+                snapshot.model_options,
+                precision=snapshot.device_policy.precision,
+            )
             load_payload = LoadCommandPayload(
                 model_spec=snapshot.model_spec_snapshot,
                 device_policy=snapshot.device_policy,
@@ -640,7 +658,11 @@ class QueueManager:
                             recoverable=False,
                         )
                     else:
-                        load_opts = extract_load_options(snapshot.model_spec_snapshot, snapshot.model_options)
+                        load_opts = extract_load_options(
+                            snapshot.model_spec_snapshot,
+                            snapshot.model_options,
+                            precision=snapshot.device_policy.precision,
+                        )
                         self._active_session_key = SessionKey.build(
                             spec=snapshot.model_spec_snapshot,
                             spec_digest=snapshot.spec_digest,
@@ -650,6 +672,7 @@ class QueueManager:
                         )
                         self._active_requested_device = snapshot.device_policy.requested_device
                         self._session_gen_id = expected_gen_id
+                        job.load_telemetry = load_data.telemetry
                         success_load = True
                         reason = ""
                         err = None
