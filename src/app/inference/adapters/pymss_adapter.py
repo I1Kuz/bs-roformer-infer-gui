@@ -7,6 +7,7 @@ import contextlib
 import copy
 import gc
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, final
 
@@ -96,7 +97,26 @@ def resolve_roformer_chunk_size(config: Any, preset: str, vram_limit: float) -> 
     return max(hop_length, (int(target_chunk) // hop_length) * hop_length)
 
 
-def _prepare_pymss_config_file(config_path: Path, native_sample_rate: int) -> tuple[str, Path | None]:
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _extract_non_power_of_two_nfft(parsed: Mapping[str, Any]) -> int | None:
+    """Returns n_fft when the config declares an FFT size incompatible with CUDA FP16 cuFFT."""
+    audio_raw = parsed.get("audio")
+    model_raw = parsed.get("model")
+    candidates: list[object] = []
+    if isinstance(audio_raw, Mapping):
+        candidates.append(audio_raw.get("n_fft"))
+    if isinstance(model_raw, Mapping):
+        candidates.extend((model_raw.get("stft_n_fft"), model_raw.get("n_fft")))
+    for raw in candidates:
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 and not _is_power_of_two(raw):
+            return raw
+    return None
+
+
+def _prepare_pymss_config_file(config_path: Path, native_sample_rate: int) -> tuple[str, Path | None, int | None]:
     """Ensures YAML configs lacking top-level `audio` expose chunk/hop/sample_rate expected by pymss."""
     import yaml
 
@@ -118,7 +138,9 @@ def _prepare_pymss_config_file(config_path: Path, native_sample_rate: int) -> tu
     raw_text = config_path.read_text(encoding="utf-8")
     parsed = yaml.load(raw_text, Loader=_TupleSafeLoader)  # SafeLoader + tuple tag only
     if not isinstance(parsed, dict):
-        return str(config_path), None
+        return str(config_path), None, None
+
+    non_pow2_nfft = _extract_non_power_of_two_nfft(parsed)
 
     audio_raw = parsed.get("audio")
     audio_map = dict(audio_raw) if isinstance(audio_raw, dict) else {}
@@ -143,7 +165,7 @@ def _prepare_pymss_config_file(config_path: Path, native_sample_rate: int) -> tu
         changed = True
 
     if not changed:
-        return str(config_path), None
+        return str(config_path), None, non_pow2_nfft
 
     class _TupleSafeDumper(yaml.SafeDumper):
         pass
@@ -164,12 +186,31 @@ def _prepare_pymss_config_file(config_path: Path, native_sample_rate: int) -> tu
     ) as tmp_fh:
         _ = yaml.dump(normalized, tmp_fh, Dumper=_TupleSafeDumper, sort_keys=False)
         tmp_path = Path(tmp_fh.name)
-    return str(tmp_path), tmp_path
+    return str(tmp_path), tmp_path, non_pow2_nfft
 
 
-def _resolve_pymss_precision(requested_precision: str, resolved_device: str) -> tuple[str, bool]:
+def _resolve_pymss_precision(
+    requested_precision: str,
+    resolved_device: str,
+    *,
+    non_pow2_nfft: int | None = None,
+) -> tuple[str, bool]:
     req = validate_precision_choice(requested_precision)
     if resolved_device.startswith("cuda"):
+        if non_pow2_nfft is not None:
+            if req == "fp16":
+                raise AdapterError(
+                    "UNSUPPORTED_PRECISION",
+                    (
+                        f"Precision 'fp16' is not supported for n_fft={non_pow2_nfft} on CUDA "
+                        "(cuFFT requires power-of-two sizes for half precision); use Auto or FP32"
+                    ),
+                    recoverable=False,
+                )
+            if req in ("auto", "fp32"):
+                if req == "auto":
+                    logger.info("Using fp32 precision for CUDA model with non-power-of-two n_fft=%d", non_pow2_nfft)
+                return "fp32", False
         if req in ("auto", "fp16"):
             return "fp16", True
         if req == "fp32":
@@ -315,47 +356,50 @@ class PyMSSAdapter:
                     raise AdapterError("CUDA_UNAVAILABLE", "CUDA requested but not available", recoverable=False)
                 resolved_dev_str = "cuda:0" if device == "cuda" else device
 
-            resolved_prec, use_amp = _resolve_pymss_precision(precision, resolved_dev_str)
-
-            if vram_limit_gb > 0 and torch.cuda.is_available() and resolved_dev_str.startswith("cuda"):
-                total_memory = torch.cuda.get_device_properties(0).total_memory
-                limit_bytes = float(vram_limit_gb) * 1024 * 1024 * 1024
-                if limit_bytes < total_memory:
-                    try:
-                        torch.cuda.set_per_process_memory_fraction(limit_bytes / total_memory, 0)
-                    except Exception as exc:
-                        logger.warning("Failed to set CUDA memory fraction: %s", exc)
-
-            inf_params: dict[str, Any] = {
-                "use_amp": use_amp,
-                "normalize": False,
-                "standardize": False,
-            }
-            if hasattr(load_options, "batch_size"):
-                bs = getattr(load_options, "batch_size", None)
-                if bs is not None:
-                    inf_params["batch_size"] = max(1, int(bs))
-            _ = inf_params.setdefault("batch_size", 1)
-
             temp_cfg_path: Path | None = None
-            if spec.architecture == "vr":
-                config_arg: str | None = None
-            else:
-                assert artifacts.config_file is not None
-                config_arg, temp_cfg_path = _prepare_pymss_config_file(
-                    Path(artifacts.config_file),
-                    spec.audio_contract.native_sample_rate,
+            non_pow2_nfft: int | None = None
+            try:
+                if spec.architecture == "vr":
+                    config_arg: str | None = None
+                else:
+                    assert artifacts.config_file is not None
+                    config_arg, temp_cfg_path, non_pow2_nfft = _prepare_pymss_config_file(
+                        Path(artifacts.config_file),
+                        spec.audio_contract.native_sample_rate,
+                    )
+
+                resolved_prec, use_amp = _resolve_pymss_precision(
+                    precision, resolved_dev_str, non_pow2_nfft=non_pow2_nfft
                 )
 
-            def _pymss_progress(done: int, total: int, message: str) -> None:
-                if self._active_cb is not None and total > 0:
-                    frac = max(0.0, min(1.0, float(done) / float(total)))
-                    self._active_cb("separating", frac, str(message))
+                if vram_limit_gb > 0 and torch.cuda.is_available() and resolved_dev_str.startswith("cuda"):
+                    total_memory = torch.cuda.get_device_properties(0).total_memory
+                    limit_bytes = float(vram_limit_gb) * 1024 * 1024 * 1024
+                    if limit_bytes < total_memory:
+                        try:
+                            torch.cuda.set_per_process_memory_fraction(limit_bytes / total_memory, 0)
+                        except Exception as exc:
+                            logger.warning("Failed to set CUDA memory fraction: %s", exc)
 
-            sep_kwargs: dict[str, Any] = {}
-            if spec.target_instrument_override is not None:
-                sep_kwargs["target_instrument_override"] = spec.target_instrument_override
-            try:
+                inf_params: dict[str, Any] = {
+                    "use_amp": use_amp,
+                    "normalize": False,
+                    "standardize": False,
+                }
+                if hasattr(load_options, "batch_size"):
+                    bs = getattr(load_options, "batch_size", None)
+                    if bs is not None:
+                        inf_params["batch_size"] = max(1, int(bs))
+                _ = inf_params.setdefault("batch_size", 1)
+
+                def _pymss_progress(done: int, total: int, message: str) -> None:
+                    if self._active_cb is not None and total > 0:
+                        frac = max(0.0, min(1.0, float(done) / float(total)))
+                        self._active_cb("separating", frac, str(message))
+
+                sep_kwargs: dict[str, Any] = {}
+                if spec.target_instrument_override is not None:
+                    sep_kwargs["target_instrument_override"] = spec.target_instrument_override
                 sep = MSSeparator(
                     model_type=spec.architecture,
                     model_path=str(artifacts.primary_weights),

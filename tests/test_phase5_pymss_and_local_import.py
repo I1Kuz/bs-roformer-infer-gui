@@ -1521,4 +1521,28 @@ def test_hub_gui_dialog_details_filter_download_and_delete(
         dlg.destroy()
 
 
+def test_pymss_non_power_of_two_nfft_precision_policy(tmp_path: Path) -> None:
+    """CUDA cuFFT requires power-of-two FFT sizes in fp16; auto resolves to fp32 and explicit fp16 rejects."""
+    from app.inference.adapters.base import AdapterError
+    from app.inference.adapters.pymss_adapter import (
+        _prepare_pymss_config_file,  # pyright: ignore[reportPrivateUsage]
+        _resolve_pymss_precision,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    cfg = tmp_path / "mdx_12288.yaml"
+    _ = cfg.write_text("audio:\n  chunk_size: 260096\n  hop_length: 2048\n  n_fft: 12288\n  sample_rate: 44100\n", encoding="utf-8")
+    _, temp_cfg, non_pow2 = _prepare_pymss_config_file(cfg, 44100)
+    assert temp_cfg is None
+    assert non_pow2 == 12288
+
+    assert _resolve_pymss_precision("auto", "cuda:0", non_pow2_nfft=non_pow2) == ("fp32", False)
+    assert _resolve_pymss_precision("fp32", "cuda:0", non_pow2_nfft=non_pow2) == ("fp32", False)
+    with pytest.raises(AdapterError) as exc:
+        _ = _resolve_pymss_precision("fp16", "cuda:0", non_pow2_nfft=non_pow2)
+    assert exc.value.code == "UNSUPPORTED_PRECISION"
+
+    assert _resolve_pymss_precision("auto", "cuda:0", non_pow2_nfft=None) == ("fp16", True)
+
+
+
 
