@@ -23,10 +23,14 @@ bs-roformer-infer-gui/
 ├── src/app/
 │   ├── audio/          # Audio file scanner
 │   ├── core/           # Paths, logging, hardware detection
-│   ├── gui/            # Tkinter windows, dialogs, widgets
-│   ├── inference/      # Worker process client, job queue, protocol
-│   ├── models/         # Model registry manager
-│   └── storage/        # Settings persistence
+│   ├── audio_engine/   # Out-of-process mixer & playback engine
+│   ├── audio_lab/      # Analysis, DSP & mastering pipelines
+│   ├── core/           # Paths, logging, hardware detection, i18n
+│   ├── inference/      # Worker process client, job queue, adapters, protocol
+│   ├── models/         # Model Hub catalog, downloads, mastering add-ons
+│   ├── storage/        # Settings persistence
+│   ├── ui_core/        # Toolkit-independent controllers
+│   └── webui/          # Microsoft Edge WebView2 (pywebview) UI & static assets
 ```
 
 **Key design decisions:**
@@ -66,7 +70,11 @@ run_windows.bat
 .venv\Scripts\pytest
 ```
 
-## Build Executable
+## Download & Releases (.exe)
+
+Pre-built Windows installers (`*-Setup-win64.exe`) and portable builds (`*-win64-portable.zip`) are published automatically on the **[GitHub Releases](https://github.com/I1Kuz/bs-roformer-infer-gui/releases)** page via [`.github/workflows/release.yml`](.github/workflows/release.yml) whenever a version tag (`v*`, e.g. `v0.1.0`) is pushed or the **Release Windows (.exe)** workflow is triggered manually in GitHub Actions.
+
+## Build Executable Locally
 
 ```bat
 build_windows.bat
@@ -94,7 +102,7 @@ The compiled `.exe` will be in the `dist/` directory.
 
 - **[Band-Split RoFormer](https://github.com/lucidrains/BS-RoFormer)** — Original architecture by Wei-Tsung Lu et al., implemented by Phil Wang ([@lucidrains](https://github.com/lucidrains)).
 - **[bs-roformer-infer](https://github.com/openmirlab/bs-roformer-infer)** — High-performance inference engine by [OpenMirLab](https://github.com/openmirlab).
-- **[Sun Valley ttk Theme](https://github.com/rdbende/Sun-Valley-ttk-theme)** — Modern dark theme for Tkinter by [@rdbende](https://github.com/rdbende).
+- **[pywebview](https://pywebview.flowrl.com/)** + Microsoft Edge WebView2 — Lightweight desktop UI shell.
 
 ## License
 

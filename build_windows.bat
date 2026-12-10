@@ -8,7 +8,7 @@ echo ========================================================
 if not exist ".venv\Scripts\python.exe" (
     echo [ERROR] Virtual environment .venv not found.
     echo Please run install_windows.bat first.
-    pause
+    if /I not "%CI%"=="true" pause
     exit /b 1
 )
 
@@ -22,24 +22,24 @@ if %ERRORLEVEL% equ 0 (
 )
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Failed to install build dependencies.
-    pause
+    if /I not "%CI%"=="true" pause
     exit /b %ERRORLEVEL%
 )
 
 set "DIST_APP=dist\BS-RoFormer-Infer Studio"
 set "RUNTIME_KEEP=dist\_runtime_keep"
 rem PyInstaller --noconfirm wipes the whole output folder; park an existing external runtime outside it.
-if exist "%DIST_APP%\runtime\python.exe" (
+if exist "%DIST_APP%\runtime" (
     if exist "%RUNTIME_KEEP%" (
         echo [ERROR] %RUNTIME_KEEP% already exists from an interrupted build. Move it back to "%DIST_APP%\runtime" first.
-        pause
+        if /I not "%CI%"=="true" pause
         exit /b 1
     )
     echo Preserving external runtime...
     move "%DIST_APP%\runtime" "%RUNTIME_KEEP%" >nul
     if errorlevel 1 (
         echo [ERROR] Could not move the runtime folder out of the build output.
-        pause
+        if /I not "%CI%"=="true" pause
         exit /b 1
     )
 )
@@ -86,7 +86,7 @@ if exist "%RUNTIME_KEEP%" (
 if not "%BUILD_RC%"=="0" (
     echo.
     echo [ERROR] PyInstaller build failed with exit code %BUILD_RC%.
-    pause
+    if /I not "%CI%"=="true" pause
     exit /b %BUILD_RC%
 )
 

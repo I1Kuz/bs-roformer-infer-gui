@@ -1,8 +1,8 @@
 name: CI
- 
+
 on:
   push:
-    branches: ["main", "master"]
+    branches: ["main", "master", "feat/**"]
   pull_request:
     branches: ["main", "master"]
 
@@ -22,14 +22,13 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Run ruff
-        run: uv run ruff check src/ tests/
+        run: uv run ruff check src tests
 
       - name: Run basedpyright
         run: uv run basedpyright
 
-      - name: Run tests
-        run: uv run pytest
-
+      - name: Run tests (CPU)
+        run: uv run pytest -q -p no:cacheprovider -k "not real_cuda"

@@ -1,0 +1,151 @@
+name: Release Windows (.exe)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; empty uses version from pyproject.toml)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        default: false
+      skip_tests:
+        description: "Skip pytest before packaging (not recommended)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies (locked)
+        run: uv sync --locked
+
+      - name: Resolve release version & tag
+        shell: pwsh
+        run: |
+          $rawTag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}".Trim()
+          if (-not $rawTag -or $rawTag -notmatch '^v') {
+            $pyVer = (Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            if (-not $rawTag) { $rawTag = "v$pyVer" }
+          }
+          $cleanVer = $rawTag.TrimStart('v')
+          if ($cleanVer -notmatch '^\d+\.\d+\.\d+') {
+            $pyVer = (Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $cleanVer = $pyVer
+          }
+          "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_VERSION=$cleanVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building release $rawTag (version $cleanVer)"
+
+      - name: Run ruff
+        run: uv run ruff check src tests
+
+      - name: Run basedpyright
+        run: uv run basedpyright
+
+      - name: Run test suite (CPU)
+        if: ${{ inputs.skip_tests != true }}
+        run: uv run pytest -q -p no:cacheprovider -k "not real_cuda"
+
+      - name: Build thin WebView2 executable via PyInstaller
+        run: cmd /c build_windows.bat
+
+      - name: Bundle uv & runtime scripts and verify thin GUI bundle
+        shell: pwsh
+        run: |
+          $appDir = "dist\BS-RoFormer-Infer Studio"
+          $exe = Join-Path $appDir "BS-RoFormer-Infer Studio.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Missing executable: $exe" }
+          if (Test-Path -LiteralPath (Join-Path $appDir "_internal\torch")) {
+            throw "Thin-GUI violation: torch was bundled inside _internal"
+          }
+          $uvSrc = (Get-Command uv -ErrorAction Stop).Source
+          Copy-Item -LiteralPath $uvSrc -Destination (Join-Path $appDir "uv.exe") -Force
+          Copy-Item -LiteralPath "pyproject.toml" -Destination $appDir -Force
+          Copy-Item -LiteralPath "uv.lock" -Destination $appDir -Force
+          $scriptsDir = Join-Path $appDir "scripts"
+          New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
+          Copy-Item -LiteralPath "scripts\install_runtime.ps1" -Destination $scriptsDir -Force
+          Copy-Item -LiteralPath "scripts\setup_runtime.bat" -Destination $scriptsDir -Force
+
+          New-Item -ItemType Directory -Force -Path "dist\release" | Out-Null
+          $portableZip = "dist\release\BS-RoFormer-Infer-Studio-v$($env:APP_VERSION)-win64-portable.zip"
+          Compress-Archive -Path "$appDir\*" -DestinationPath $portableZip -CompressionLevel Optimal -Force
+
+      - name: Build Windows Setup installer (.exe) with Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = $null
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($cmd) { $iscc = $cmd.Source }
+          if (-not $iscc) {
+            $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path -LiteralPath $defaultIscc) { $iscc = $defaultIscc }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) { throw "Inno Setup compiler (ISCC.exe) not found" }
+
+          & $iscc "/DMyAppVersion=$($env:APP_VERSION)" "installer\setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $setupExe = "dist\installer\BS-RoFormer-Infer-Studio-v$($env:APP_VERSION)-Setup-win64.exe"
+          if (-not (Test-Path -LiteralPath $setupExe)) { throw "Missing setup executable: $setupExe" }
+          Copy-Item -LiteralPath $setupExe -Destination "dist\release\" -Force
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Get-ChildItem -File "dist\release" | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
+            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Path "dist\release\SHA256SUMS.txt" -Encoding utf8
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: dist/release/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: BS-RoFormer Infer Studio ${{ env.RELEASE_TAG }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ### Windows Downloads
+            - **Installer (`.exe`)**: `BS-RoFormer-Infer-Studio-v${{ env.APP_VERSION }}-Setup-win64.exe` — installs the WebView2 desktop studio and optionally sets up the Python 3.12 AI runtime (CUDA 12.4 GPU or CPU-only) via bundled `uv`.
+            - **Portable (`.zip`)**: `BS-RoFormer-Infer-Studio-v${{ env.APP_VERSION }}-win64-portable.zip` — extract anywhere and run `scripts\setup_runtime.bat` once before launching `BS-RoFormer-Infer Studio.exe`.
+            - Checksums are provided in `SHA256SUMS.txt`.
+          files: |
+            dist/release/*-Setup-win64.exe
+            dist/release/*-win64-portable.zip
+            dist/release/SHA256SUMS.txt

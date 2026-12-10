@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, final
 
 from app.core.logging import get_logger
-from app.core.paths import get_app_data_dir, get_python_exe
+from app.core.paths import get_app_data_dir, get_application_dir, get_python_exe
 
 if TYPE_CHECKING:
     import numpy as np
@@ -174,7 +174,13 @@ def find_uv() -> Path | None:
     if found:
         return Path(found)
     py = get_python_exe()
-    for cand in (py.parent / "uv.exe", py.parent / "Scripts" / "uv.exe", py.parent / "uv"):
+    for cand in (
+        get_application_dir() / "uv.exe",
+        get_app_data_dir() / "uv.exe",
+        py.parent / "uv.exe",
+        py.parent / "Scripts" / "uv.exe",
+        py.parent / "uv",
+    ):
         if cand.is_file():
             return cand
     return None

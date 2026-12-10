@@ -76,21 +76,23 @@ def get_src_dir() -> Path:
 def get_python_exe() -> Path:
     """Returns the Python executable to run the worker process.
 
-    1. In an installed Inno Setup distribution, prefers {app}/runtime/python.exe.
-    2. In user AppData runtime (if installed previously with CUDA support).
+    1. In a bundled Windows distribution, prefers {app}/runtime/(Scripts/)python.exe.
+    2. In user AppData runtime (created by installer or setup_runtime.bat).
     3. Otherwise (in development or virtualenv), uses the current sys.executable.
     """
-    installed_runtime = get_application_dir() / "runtime" / "python.exe"
-    if installed_runtime.exists():
-        return installed_runtime
-
-    appdata_runtime = get_app_data_dir() / "runtime" / "python.exe"
-    if appdata_runtime.exists():
-        return appdata_runtime
+    candidates = (
+        get_application_dir() / "runtime" / "python.exe",
+        get_application_dir() / "runtime" / "Scripts" / "python.exe",
+        get_app_data_dir() / "runtime" / "python.exe",
+        get_app_data_dir() / "runtime" / "Scripts" / "python.exe",
+    )
+    for cand in candidates:
+        if cand.exists():
+            return cand
 
     if getattr(sys, "frozen", False):
         # Never return the frozen GUI .exe as a worker Python interpreter (prevents recursive GUI launch).
-        return installed_runtime
+        return candidates[0]
 
     return Path(sys.executable)
 
