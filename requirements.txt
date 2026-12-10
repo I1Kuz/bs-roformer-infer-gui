@@ -1,6 +1,7 @@
+# Note: For uv, prefer `uv sync --locked` (or `uv pip install --index-strategy unsafe-best-match -r requirements.txt`).
 --extra-index-url https://download.pytorch.org/whl/cu124
-torch>=2.6.0
-torchaudio>=2.6.0
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
 sv-ttk
 pywinstyles
 pymss==2.5.0

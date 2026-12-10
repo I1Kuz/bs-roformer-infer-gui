@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Mapping
@@ -118,6 +119,14 @@ class WorkerClient:
         if not self.python_exe.exists():
             logger.error("Python runtime not found at %s. Cannot start worker.", self.python_exe)
             return False
+        if getattr(sys, "frozen", False):
+            with contextlib.suppress(OSError):
+                if self.python_exe.resolve() == Path(sys.executable).resolve():
+                    logger.error(
+                        "Refusing to launch frozen GUI executable %s as worker Python runtime.",
+                        self.python_exe,
+                    )
+                    return False
         if not self.worker_script.exists():
             logger.error("Worker script not found at %s. Cannot start worker.", self.worker_script)
             return False

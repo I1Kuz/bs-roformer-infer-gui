@@ -451,14 +451,32 @@ class PyMSSAdapter:
         chunk_samples: int | None,
         overlap_steps: int | None,
     ) -> None:
+        audio_cfg = getattr(cfg, "audio", None)
+        inf_cfg = getattr(cfg, "inference", None)
+        orig_chunk_raw = getattr(audio_cfg, "chunk_size", None) if audio_cfg is not None else None
+        if orig_chunk_raw is None and inf_cfg is not None:
+            orig_chunk_raw = getattr(inf_cfg, "chunk_size", None)
+        orig_chunk = max(1, int(orig_chunk_raw) if orig_chunk_raw is not None else 485100)
+
         if chunk_samples is not None:
             chunk = max(1, int(chunk_samples))
             params["chunk_size"] = chunk
         else:
-            chunk = max(1, int(getattr(cfg.audio, "chunk_size", 485100)))
+            chunk = orig_chunk
+
         if overlap_steps is not None:
             ov = max(1, int(overlap_steps))
             params["overlap_size"] = max(0, chunk - max(1, chunk // ov))
+        elif chunk_samples is not None and inf_cfg is not None:
+            # Recompute overlap relative to new chunk_size so stale base_config overlap_size cannot exceed chunk
+            num_ov_raw = getattr(inf_cfg, "num_overlap", None)
+            if isinstance(num_ov_raw, int) and not isinstance(num_ov_raw, bool) and num_ov_raw >= 1:
+                params["overlap_size"] = max(0, chunk - max(1, chunk // int(num_ov_raw)))
+            else:
+                orig_ov_raw = getattr(inf_cfg, "overlap_size", None)
+                if isinstance(orig_ov_raw, (int, float)) and not isinstance(orig_ov_raw, bool) and orig_chunk > 0:
+                    ratio = max(0.0, min(0.95, float(orig_ov_raw) / float(orig_chunk)))
+                    params["overlap_size"] = min(max(0, chunk - 1), max(0, round(chunk * ratio)))
 
     def _build_per_call_params(self, cfg: Any, options: TypedOptions) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -545,11 +563,19 @@ class PyMSSAdapter:
                 req_stems = list(self._spec.stems)
 
             raw_res = self._sep.separate(mix_ch_first, pbar=False, stems=req_stems)
-            stem_mapping = resolve_stem_mapping(self._spec.stems, raw_res.keys())
-            stems = {
-                exp_stem: np.ascontiguousarray(raw_res[src_key], dtype=np.float32)
-                for exp_stem, src_key in stem_mapping.items()
-            }
+            stem_mapping = resolve_stem_mapping(
+                self._spec.stems,
+                raw_res.keys(),
+                allow_extra=(self._spec.architecture == "vr"),
+            )
+            stems: dict[str, NDArray[np.float32]] = {}
+            for exp_stem, src_key in stem_mapping.items():
+                arr = np.asarray(raw_res[src_key], dtype=np.float32)
+                if arr.ndim == 1:
+                    arr = np.column_stack((arr, arr)) if expected_ch == 2 else arr[:, np.newaxis]
+                elif arr.ndim == 2 and arr.shape[1] == 1 and expected_ch == 2:
+                    arr = np.repeat(arr, 2, axis=1)
+                stems[exp_stem] = np.ascontiguousarray(arr, dtype=np.float32)
             progress_cb("separating", 1.0, "Separation complete")
             return RawSeparationOutput(stems=stems, actual_sample_rate=expected_sr)
         except Exception as exc:

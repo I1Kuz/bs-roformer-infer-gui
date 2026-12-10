@@ -913,6 +913,18 @@ def test_legacy_renamed_artifact_sha_discovery(tmp_path: Path) -> None:
     assert resolved.primary_weights == legacy_ckpt
     assert resolved.config_file == legacy_yaml
 
+    # Extra unrelated YAML in same directory must not break sibling <weights>.yaml selection
+    _ = (legacy_dir / "notes.yaml").write_text("note: backup\n", encoding="utf-8")
+    resolved_multi = store.resolve(spec, offline_mode=True)
+    assert resolved_multi.config_file == legacy_yaml
+
+    # Also support <weights_filename>.yaml (e.g. foo.ckpt.yaml) alongside notes.yaml
+    legacy_yaml.unlink()
+    ckpt_yaml = Path(f"{legacy_ckpt}.yaml")
+    _ = ckpt_yaml.write_bytes(config_bytes)
+    resolved_ckpt_yaml = store.resolve(spec, offline_mode=True)
+    assert resolved_ckpt_yaml.config_file == ckpt_yaml
+
     # Mismatching SHA-256 with same byte length must still be rejected offline
     _ = legacy_ckpt.write_bytes(b"X" * len(weights_bytes))
     with pytest.raises(ArtifactError) as exc:
@@ -1020,5 +1032,176 @@ def test_pymss_config_without_top_level_audio_section(tmp_path: Path) -> None:
         assert out.stems["vocals"].shape == (256, 2)
     finally:
         adapter.unload()
+
+
+def test_step0_mdx23c_chunk_override_updates_overlap_size(tmp_path: Path) -> None:
+    """Changing chunk_samples on MDX23C with mdx_overlap=None updates overlap_size so step stays positive."""
+    w_path, c_path = _build_tiny_pymss_assets(tmp_path / "mdx_ov", "mdx23c")
+    raw_cfg = yaml.safe_load(c_path.read_text(encoding="utf-8"))
+    raw_cfg["audio"]["chunk_size"] = 2048
+    raw_cfg["inference"]["chunk_size"] = 2048
+    raw_cfg["inference"]["num_overlap"] = 2
+    _ = c_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    w_bytes = w_path.read_bytes()
+    c_bytes = c_path.read_bytes()
+    schema, presets = parameter_schema_for_arch("mdx23c")
+    spec = ModelSpec(
+        schema_version=SCHEMA_VERSION,
+        id="pymss.mdx23c_chunk_overlap",
+        revision="1.0.0",
+        name="MDX23C Overlap Fix",
+        architecture="mdx23c",
+        backend_id="pymss_engine",
+        source=ModelSource.BUILTIN,
+        integrity_level=IntegrityLevel.SHA256,
+        stems=("vocals", "other"),
+        derived_outputs=(),
+        audio_contract=AudioContractSpec(
+            native_sample_rate=44100,
+            canonical_channels=2,
+            supported_channels=("mono", "stereo"),
+        ),
+        device_support=DeviceSupportSpec(supports_cuda=True, supports_cpu=True),
+        parameter_schema=schema,
+        presets=presets,
+        measured_benchmarks=(),
+        artifacts=(
+            ArtifactSpec(role="weights", filename=w_path.name, size_bytes=len(w_bytes), sha256=_sha256_bytes(w_bytes), provider="pymss"),
+            ArtifactSpec(role="config", filename=c_path.name, size_bytes=len(c_bytes), sha256=_sha256_bytes(c_bytes), provider="pymss"),
+        ),
+    )
+    artifacts = ResolvedArtifacts(
+        files_by_role={"weights": (w_path,), "config": (c_path,)},
+        primary_weights=w_path,
+        config_file=c_path,
+    )
+
+    adapter = PyMSSAdapter()
+    load_opts = Mdx23cOptions(chunk_samples=None, mdx_overlap=None, tta=False, batch_size=1)
+    try:
+        adapter.load(spec, artifacts, device="cpu", vram_limit_gb=0.0, load_options=load_opts, progress_cb=lambda *_a: None)
+        override_opts = Mdx23cOptions(chunk_samples=992, mdx_overlap=None, tta=False, batch_size=1)
+        params = adapter._build_per_call_params(adapter._base_config, override_opts)  # pyright: ignore[reportPrivateUsage]
+        assert params["chunk_size"] == 992
+        # Previously stayed 1024 (>= 992); must scale to 992 - 992 // 2 = 496
+        assert params["overlap_size"] == 496
+
+        audio = np.ones((600, 2), dtype=np.float32) * 0.05
+        out = adapter.separate(audio, 44100, override_opts, lambda *_a: None)
+        assert set(out.stems.keys()) == {"vocals", "other"}
+        assert out.stems["vocals"].shape == (600, 2)
+    finally:
+        adapter.unload()
+
+
+def test_step0_vr_1d_aspiration_and_single_stem_subset(tmp_path: Path) -> None:
+    """VR 1D Aspiration outputs normalize to (N, 2) and single-stem VR subsets avoid STEM_SET_MISMATCH."""
+    from types import SimpleNamespace
+
+    from app.inference.options import PyMssOptions
+
+    fake_ckpt = tmp_path / "Harmonic_Noise.pth"
+    _ = fake_ckpt.write_bytes(b"vr-dummy")
+    schema, presets = parameter_schema_for_arch("vr")
+    spec = ModelSpec(
+        schema_version=SCHEMA_VERSION,
+        id="pymss.vr_aspiration",
+        revision="1.0.0",
+        name="VR Aspiration",
+        architecture="vr",
+        backend_id="pymss_engine",
+        source=ModelSource.BUILTIN,
+        integrity_level=IntegrityLevel.SHA256,
+        stems=("no_aspiration",),
+        derived_outputs=(),
+        audio_contract=AudioContractSpec(native_sample_rate=44100, canonical_channels=2, supported_channels=("mono", "stereo")),
+        device_support=DeviceSupportSpec(supports_cuda=True, supports_cpu=True),
+        parameter_schema=schema,
+        presets=presets,
+        measured_benchmarks=(),
+        artifacts=(ArtifactSpec(role="weights", filename=fake_ckpt.name, size_bytes=8, sha256=_sha256_bytes(b"vr-dummy"), provider="pymss"),),
+    )
+
+    adapter = PyMSSAdapter()
+    adapter._state = AdapterState.READY  # pyright: ignore[reportPrivateUsage]
+    adapter._spec = spec  # pyright: ignore[reportPrivateUsage]
+    adapter._base_config = SimpleNamespace(  # pyright: ignore[reportPrivateUsage]
+        audio=SimpleNamespace(sample_rate=44100),
+        inference=SimpleNamespace(batch_size=2, window_size=512, aggression=5),
+    )
+    adapter._sep = SimpleNamespace(  # pyright: ignore[reportPrivateUsage]
+        use_tta=False,
+        model=SimpleNamespace(enable_tta=False, batch_size=1, use_amp=False, window_size=512, aggressiveness={"value": 0.05}),
+        update_inference_params=lambda cfg, _params: cfg,
+        separate=lambda _mix, pbar=False, stems=None: {
+            "No Aspiration": np.ones((128,), dtype=np.float32) * 0.2,
+            "Aspiration": np.zeros((128,), dtype=np.float32),
+        },
+        close=lambda: None,
+    )
+
+    out = adapter.separate(
+        np.ones((128, 2), dtype=np.float32) * 0.2,
+        44100,
+        PyMssOptions(chunk_samples=None, overlap_steps=None, window_size=512, aggression=5, batch_size=1, tta=False),
+        lambda *_a: None,
+    )
+    assert set(out.stems.keys()) == {"no_aspiration"}
+    assert out.stems["no_aspiration"].shape == (128, 2)
+    assert out.stems["no_aspiration"].dtype == np.float32
+
+
+def test_step0_frozen_exe_never_self_spawns_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In frozen mode without runtime/python.exe, get_python_exe and WorkerClient refuse self-relaunch."""
+    import app.core.paths as paths
+    from app.inference import engine
+
+    fake_app_dir = tmp_path / "frozen_app"
+    fake_app_dir.mkdir()
+    fake_exe = fake_app_dir / "BS-RoFormer-Infer Studio.exe"
+    _ = fake_exe.write_bytes(b"MZ")
+    fake_worker = tmp_path / "worker_process.py"
+    _ = fake_worker.write_text("# dummy", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    monkeypatch.setattr(paths, "get_application_dir", lambda: fake_app_dir)
+    monkeypatch.setattr(paths, "get_app_data_dir", lambda: tmp_path / "appdata")
+
+    resolved_py = paths.get_python_exe()
+    assert resolved_py != fake_exe
+    assert not resolved_py.exists()
+
+    # Even if frozen sys.executable is passed directly, WorkerClient must refuse to spawn it
+    spawn_called = False
+
+    def _fail_if_spawned(*_a: Any, **_kw: Any) -> Any:
+        nonlocal spawn_called
+        spawn_called = True
+        raise AssertionError("Must not spawn frozen GUI exe as worker")
+
+    monkeypatch.setattr(engine, "spawn_contained_child", _fail_if_spawned)
+    client = engine.WorkerClient(lambda _ev: None, python_exe=fake_exe, worker_script=fake_worker, src_dir=tmp_path)
+    assert client.start() is False
+    assert spawn_called is False
+
+    # LocalModelStore must likewise reject missing runtime / frozen GUI exe without spawning
+    store_default = LocalModelStore(models_root=tmp_path / "local_models_frozen")
+    assert store_default._python_exe != fake_exe  # pyright: ignore[reportPrivateUsage]
+    store_explicit_exe = LocalModelStore(models_root=tmp_path / "local_models_frozen2", python_exe=fake_exe)
+    w_dummy, c_dummy = _build_tiny_pymss_assets(tmp_path / "frozen_local_assets", "mel_band_roformer")
+
+    monkeypatch.setattr(subprocess, "run", _fail_if_spawned)
+    for bad_store in (store_default, store_explicit_exe):
+        with pytest.raises(LocalImportError) as exc_rt:
+            _ = bad_store.import_model(
+                name="Should Not Spawn",
+                architecture="mel_band_roformer",
+                weights_path=w_dummy,
+                config_path=c_dummy,
+            )
+        assert exc_rt.value.code == "MISSING_RUNTIME"
+
 
 

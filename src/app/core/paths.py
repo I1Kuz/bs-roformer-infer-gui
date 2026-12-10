@@ -86,6 +86,10 @@ def get_python_exe() -> Path:
     if appdata_runtime.exists():
         return appdata_runtime
 
+    if getattr(sys, "frozen", False):
+        # Never return the frozen GUI .exe as a worker Python interpreter (prevents recursive GUI launch).
+        return installed_runtime
+
     return Path(sys.executable)
 
 

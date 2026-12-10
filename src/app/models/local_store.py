@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -146,8 +147,7 @@ class LocalModelStore:
 
     @staticmethod
     def _resolve_default_python() -> Path:
-        exe = get_python_exe()
-        return exe if exe.is_file() else Path(sys.executable)
+        return get_python_exe()
 
     def load_specs(self) -> dict[str, ModelSpec]:
         if not self.registry_path.is_file():
@@ -374,6 +374,19 @@ class LocalModelStore:
         *,
         timeout_sec: float,
     ) -> dict[str, object]:
+        if not self._python_exe.is_file():
+            raise LocalImportError(
+                "MISSING_RUNTIME",
+                f"External Python runtime not found at {self._python_exe}",
+            )
+        if getattr(sys, "frozen", False):
+            with contextlib.suppress(OSError):
+                if self._python_exe.resolve() == Path(sys.executable).resolve():
+                    raise LocalImportError(
+                        "MISSING_RUNTIME",
+                        f"Refusing to launch frozen GUI executable {self._python_exe} as validation runtime.",
+                    )
+
         env = os.environ.copy()
         env["PYTHONPATH"] = str(get_src_dir())
         env["CUDA_VISIBLE_DEVICES"] = ""

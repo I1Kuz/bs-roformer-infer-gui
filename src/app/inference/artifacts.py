@@ -243,6 +243,7 @@ class ArtifactStore:
                 if not candidate_dir.is_dir():
                     continue
                 found: dict[str, Path] = {}
+                matched_weight_paths: list[Path] = []
                 ok = True
                 # Resolve required weights first (supports renamed legacy files whose SHA-256 matches 1:1)
                 for art in spec.artifacts:
@@ -251,7 +252,10 @@ class ArtifactStore:
                     req_sha = spec.integrity_level == IntegrityLevel.SHA256 or art.role == "weights"
                     candidate_file = candidate_dir / art.filename
                     if verify_artifact_file(candidate_file, art, require_sha256=req_sha):
-                        found[art.filename] = candidate_file.resolve()
+                        resolved_item = candidate_file.resolve()
+                        found[art.filename] = resolved_item
+                        if art.role == "weights":
+                            matched_weight_paths.append(resolved_item)
                         continue
                     matched_renamed: Path | None = None
                     if art.sha256 is not None and art.size_bytes > 0:
@@ -265,6 +269,8 @@ class ArtifactStore:
                                 break
                     if matched_renamed is not None:
                         found[art.filename] = matched_renamed
+                        if art.role == "weights":
+                            matched_weight_paths.append(matched_renamed)
                     else:
                         ok = False
                         break
@@ -278,6 +284,24 @@ class ArtifactStore:
                     candidate_file = candidate_dir / art.filename
                     if verify_artifact_file(candidate_file, art, require_sha256=req_sha):
                         found[art.filename] = candidate_file.resolve()
+                        continue
+                    sibling_match: Path | None = None
+                    if not req_sha:
+                        for w_path in matched_weight_paths:
+                            candidates_for_w = (
+                                w_path.with_suffix(".yaml"),
+                                w_path.with_suffix(".yml"),
+                                Path(f"{w_path}.yaml"),
+                                Path(f"{w_path}.yml"),
+                            )
+                            for sib in candidates_for_w:
+                                if sib.is_file() and sib.stat().st_size > 0:
+                                    sibling_match = sib.resolve()
+                                    break
+                            if sibling_match is not None:
+                                break
+                    if sibling_match is not None:
+                        found[art.filename] = sibling_match
                         continue
                     yaml_candidates = [
                         p for p in sorted(candidate_dir.iterdir())
