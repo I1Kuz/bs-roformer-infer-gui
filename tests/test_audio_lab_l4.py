@@ -53,7 +53,7 @@ def test_audio_lab_controller_analyze_quick_dsp_presets_and_i18n(
     try:
         chains_payload = ctl.lab.list_chains()
         chains = chains_payload["chains"]
-        assert len([c for c in chains if c["builtin"]]) == 4
+        assert len([c for c in chains if c["builtin"]]) == 8
         assert len(chains[0]["steps"]) == 4
         assert len(chains[0]["validation"]["missing_model_ids"]) >= 1
         assert sm.settings.lab_batch_by_stage is True

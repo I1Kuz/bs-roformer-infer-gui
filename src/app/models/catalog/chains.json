@@ -157,6 +157,258 @@
           }
         }
       ]
+    },
+    {
+      "schema_version": 1,
+      "id": "master_streaming_14",
+      "name": "Streaming Master (-14 LUFS)",
+      "description": "Clean-up, gentle tone and glue, mono bass, then true-peak limiting to -14 LUFS / -1 dBTP for Spotify, YouTube and Tidal.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "dsp",
+          "step_id": "highpass",
+          "dsp": {
+            "operation": "highpass",
+            "params": {
+              "cutoff_hz": 28.0,
+              "remove_dc": true
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "tone_eq",
+          "dsp": {
+            "operation": "master_eq",
+            "params": {
+              "low_shelf_db": 0.5,
+              "high_shelf_db": 1.0
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "glue_comp",
+          "dsp": {
+            "operation": "compressor",
+            "params": {
+              "threshold_db": -20.0,
+              "ratio": 1.8,
+              "attack_ms": 30.0,
+              "release_ms": 200.0,
+              "knee_db": 6.0
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "mono_bass",
+          "dsp": {
+            "operation": "stereo_imager",
+            "params": {
+              "width": 1.05,
+              "mono_bass_hz": 110.0
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "limiter",
+          "dsp": {
+            "operation": "true_peak_limiter",
+            "params": {
+              "ceiling_dbtp": -1.0,
+              "target_lufs": -14.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "master_club_9",
+      "name": "Club / High-Impact Master (-9.5 LUFS)",
+      "description": "Tighter low end, punchy compression and soft saturation, limited to -9.5 LUFS / -1.5 dBTP for club playback.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "dsp",
+          "step_id": "highpass",
+          "dsp": {
+            "operation": "highpass",
+            "params": {
+              "cutoff_hz": 32.0,
+              "remove_dc": true
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "punch_comp",
+          "dsp": {
+            "operation": "compressor",
+            "params": {
+              "threshold_db": -16.0,
+              "ratio": 3.0,
+              "attack_ms": 15.0,
+              "release_ms": 120.0,
+              "knee_db": 6.0,
+              "makeup_db": 2.0
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "saturate",
+          "dsp": {
+            "operation": "saturator",
+            "params": {
+              "drive_db": 2.0,
+              "mode": "soft_clip",
+              "mix": 0.6
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "mono_bass",
+          "dsp": {
+            "operation": "stereo_imager",
+            "params": {
+              "width": 1.1,
+              "mono_bass_hz": 120.0
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "limiter",
+          "dsp": {
+            "operation": "true_peak_limiter",
+            "params": {
+              "ceiling_dbtp": -1.5,
+              "target_lufs": -9.5
+            }
+          }
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "delimit_and_remaster",
+      "name": "De-Limit & Re-Master",
+      "description": "Undo over-limiting with the becruily de-limit model, then re-master gently to -14 LUFS / -1 dBTP.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "separate",
+          "step_id": "delimit",
+          "model_id": "dynamic.pymss_engine.bs_roformer.becruily_delimit",
+          "stem_selector": "restored_audio_dynamics"
+        },
+        {
+          "kind": "dsp",
+          "step_id": "highpass",
+          "dsp": {
+            "operation": "highpass",
+            "params": {
+              "cutoff_hz": 28.0,
+              "remove_dc": true
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "tone_eq",
+          "dsp": {
+            "operation": "master_eq",
+            "params": {
+              "high_shelf_db": 0.5
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "limiter",
+          "dsp": {
+            "operation": "true_peak_limiter",
+            "params": {
+              "ceiling_dbtp": -1.0,
+              "target_lufs": -14.0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "mp3_rescue_and_master",
+      "name": "Lo-Fi / MP3 Rescue & Master",
+      "description": "Restore lossy high end with Apollo, trim silence, glue and limit to -14 LUFS / -1 dBTP.",
+      "keep_intermediate": false,
+      "batch_by_stage": true,
+      "export_format": "WAV 24-bit",
+      "clipping_policy": "linear_attenuate",
+      "sample_rate_mode": "source",
+      "steps": [
+        {
+          "kind": "separate",
+          "step_id": "apollo_restore",
+          "model_id": "dynamic.pymss_engine.apollo.apollo_lq_mp3_restoration",
+          "stem_selector": "restored"
+        },
+        {
+          "kind": "dsp",
+          "step_id": "trim_silence",
+          "dsp": {
+            "operation": "trim_silence",
+            "params": {
+              "threshold_db": -50.0,
+              "pad_ms": 50.0,
+              "fade_ms": 15.0,
+              "mode": "both"
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "glue_comp",
+          "dsp": {
+            "operation": "compressor",
+            "params": {
+              "threshold_db": -20.0,
+              "ratio": 2.0,
+              "attack_ms": 20.0,
+              "release_ms": 180.0,
+              "knee_db": 6.0
+            }
+          }
+        },
+        {
+          "kind": "dsp",
+          "step_id": "limiter",
+          "dsp": {
+            "operation": "true_peak_limiter",
+            "params": {
+              "ceiling_dbtp": -1.0,
+              "target_lufs": -14.0
+            }
+          }
+        }
+      ]
     }
   ]
 }

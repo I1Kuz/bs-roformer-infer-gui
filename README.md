@@ -2,7 +2,7 @@
 
 A lightweight desktop GUI for AI-powered audio source separation using [BS-RoFormer](https://github.com/openmirlab/bs-roformer-infer) models.
 
-[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12-blue)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](https://www.microsoft.com/windows)
 
@@ -98,4 +98,8 @@ The compiled `.exe` will be in the `dist/` directory.
 
 ## License
 
-[GPL-3.0](LICENSE)
+[GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later).
+
+Versions up to and including commit `40b33c2` were released under GPL-3.0-or-later.
+If you run a modified version as a network service, the AGPL requires you to offer
+its source code to the users of that service.

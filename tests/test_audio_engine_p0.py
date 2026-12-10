@@ -228,3 +228,36 @@ def test_audio_player_client_ipc_roundtrip(tmp_path: Path) -> None:
     finally:
         client.stop()
     assert not client.is_alive
+
+
+def test_master_level_match_turns_master_down_for_listening_but_not_in_export(tmp_path: Path) -> None:
+    """attenuation_factor > 1 (master louder than original): playback is level-matched, export is not."""
+    orig_path = tmp_path / "orig.wav"
+    master_path = tmp_path / "master.wav"
+    sf.write(str(orig_path), np.full((4410, 2), 0.2, dtype=np.float32), 44100, subtype="FLOAT")
+    sf.write(str(master_path), np.full((4410, 2), 0.4, dtype=np.float32), 44100, subtype="FLOAT")
+    req = MixerSessionRequest(
+        title="Master",
+        model_name="Stem Master",
+        tracks=(
+            TrackSource("original", "Original", "original", str(orig_path)),
+            TrackSource("master", "Master", "stem", str(master_path)),
+        ),
+        attenuation_factor=2.0,
+    )
+    eng = StemMixerEngine(req)
+    try:
+        eng.set_playing(True)
+        for _ in range(4):  # let the gain ramp settle
+            blk, _ = eng.render_block(256)
+        assert float(np.median(blk)) == pytest.approx(0.2, abs=1e-3)  # master heard at the original's level
+        eng.set_ab_mode("original")
+        for _ in range(4):
+            blk, _ = eng.render_block(256)
+        assert float(np.median(blk)) == pytest.approx(0.2, abs=1e-3)  # original never boosted
+        out_wav = tmp_path / "export.wav"
+        _ = eng.render_custom_mix_to_file(out_wav, AudioExportFormat.WAV_32_FLOAT)
+        exported, _sr = sf.read(str(out_wav), dtype="float32")
+        assert float(np.median(exported)) == pytest.approx(0.4, abs=1e-4)  # real master level kept
+    finally:
+        eng.close()

@@ -3,7 +3,7 @@ name = "bs-roformer-infer-gui"
 version = "0.1.0"
 description = "BS-RoFormer Infer Studio GUI"
 readme = "README.md"
-license = { text = "GPL-3.0-or-later" }
+license = { text = "AGPL-3.0-or-later" }
 authors = [
     { name = "I1Kuz", email = "i1marqueeit@gmail.com" }
 ]
@@ -96,6 +96,7 @@ exclude = [
     "**/tests/**",
     "**/.venv/**",
     "**/__pycache__/**",
+    "src/app/models/addon_scripts/**",
 ]
 
 [tool.pytest.ini_options]

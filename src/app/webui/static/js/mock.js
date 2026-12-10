@@ -1,5 +1,7 @@
 // Mock backend for previewing the UI in a normal browser (no Python). Mirrors the AppController payloads.
 
+import { MOCK_DSP_SCHEMA } from "./mock_dsp_schema.js";
+
 export function createMock(push) {
   let verifyCancel = false;
   const models = [
@@ -47,8 +49,12 @@ export function createMock(push) {
     true_peak_dbtp: -0.05, clipped_samples: 3, dc_offset: 0.0004, bpm: 124.0, bpm_confidence: 0.84,
     musical_key: "A minor", camelot_key: "8A", key_confidence: 0.78,
     leading_silence_sec: 0.12, trailing_silence_sec: 1.45, silence_spans: [[183.05, 184.5]],
-    warnings: ["clipping", "edge_silence"], bpm_uncertain: false,
+    crest_factor_db: 5.1, plr_lu: 13.35, stereo_correlation: 0.71, stereo_width_ratio: 0.38,
+    band_levels_db: [-11.8, -5.2, -6.9, -6.4, -15.1, -27.6], spectrum_bands: ["sub", "low", "low_mid", "high_mid", "presence", "air"],
+    high_freq_rolloff_hz: 16020.0,
+    warnings: ["clipping", "edge_silence", "over_compressed", "lossy_rolloff"], bpm_uncertain: false,
   };
+  sampleReport.analysis_version = 2;
   const builtinChains = [
     {
       schema_version: 1, id: "clean_studio_vocal", name: "Clean Studio Vocal",
@@ -77,8 +83,19 @@ export function createMock(push) {
     chain_running: false, chain_progress: null, chain_name: "", chain_error: "", chain_results: [],
     lab_batch_by_stage: true, lab_keep_intermediate: false,
     output_folder: "D:/Music/Album/separated",
-    dsp_operations: ["trim_silence", "loudness_normalize", "highpass", "noise_gate"],
+    dsp_operations: Object.keys(MOCK_DSP_SCHEMA.en.operations),
+    master_running: false, master_error: "", last_master: null,
+    delivery_profiles: MOCK_DSP_SCHEMA.en.delivery_profiles,
   };
+  const addons = {
+    installing: null, log: [], ffmpeg: false, uv: true,
+    addons: [
+      { id: "matchering", name: "Matchering 2.0", description: "Reference mastering: matches RMS, frequency response, peak amplitude and stereo width to a reference track.", license: "GPL-3.0", packages: ["matchering==2.0.6"], python: "3.11", operations: ["matchering_master"], size_mb: 120, homepage: "", needs_ffmpeg: false, notes: "", copyleft: true, state: "ready", error: "", path: "C:/Users/me/AppData/Local/BSRoFormer Studio/addons/matchering" },
+      { id: "pedalboard", name: "Pedalboard (VST3 host)", description: "Spotify's audio plugin host: run your own VST3 effects as a LAB chain step.", license: "GPL-3.0", packages: ["pedalboard>=0.9,<1.0"], python: "3.11", operations: ["vst3_fx"], size_mb: 60, homepage: "", needs_ffmpeg: false, notes: "Plugins run out-of-process; a crashing plugin cannot take the app down.", copyleft: true, state: "not_installed", error: "", path: "C:/Users/me/AppData/Local/BSRoFormer Studio/addons/pedalboard" },
+      { id: "audiosr", name: "AudioSR (48 kHz upscaler)", description: "Diffusion-based audio super-resolution: regenerates missing high frequencies of band-limited audio.", license: "MIT", packages: ["audiosr==0.0.7"], python: "3.10", operations: ["audiosr_upscale"], size_mb: 6500, homepage: "", needs_ffmpeg: true, notes: "Downloads PyTorch and ~6 GB of model weights on first use; GPU strongly recommended.", copyleft: false, state: "not_installed", error: "", path: "C:/Users/me/AppData/Local/BSRoFormer Studio/addons/audiosr" },
+    ],
+  };
+  let addonCancel = false;
   const bench = {
     running: false,
     input_file: "D:/Music/Album/Intro.flac",
@@ -381,6 +398,83 @@ export function createMock(push) {
     lab_pick_folder_and_run_chain: (spec, b, k) => ok({ ...lab, chain_name: spec.name || "Batch" }),
     lab_cancel: () => { lab.chain_running = false; lab.chain_progress = null; return ok(lab); },
     lab_open_result_in_mixer: () => ok(mixer),
+    lab_dsp_schema: () => ok(MOCK_DSP_SCHEMA[state.language === "uk" ? "uk" : "en"]),
+    lab_suggest_mastering: (profileId, allowAi) => {
+      const prof = MOCK_DSP_SCHEMA.en.delivery_profiles.find((p) => p.id === profileId) || MOCK_DSP_SCHEMA.en.delivery_profiles[0];
+      const steps = [];
+      const reasons = [];
+      if (allowAi) {
+        steps.push({ kind: "separate", step_id: "delimit", model_id: "kim_melbandroformer", stem_selector: "vocals" });
+        reasons.push({ code: "clipped_or_overcompressed", step_id: "delimit" });
+      }
+      steps.push({ kind: "dsp", step_id: "trim_silence", dsp: { operation: "trim_silence", params: { threshold_db: -55, pad_ms: 80, fade_ms: 20, mode: "both" } } });
+      reasons.push({ code: "edge_silence", step_id: "trim_silence" });
+      steps.push({ kind: "dsp", step_id: "mono_bass", dsp: { operation: "stereo_imager", params: { width: 1.0, mono_bass_hz: 110 } } });
+      reasons.push({ code: "mono_bass", step_id: "mono_bass" });
+      steps.push({ kind: "dsp", step_id: "limiter", dsp: { operation: "true_peak_limiter", params: { ceiling_dbtp: prof.ceiling_dbtp, target_lufs: prof.target_lufs, lookahead_ms: 5, release_ms: 80, oversample: 4 } } });
+      reasons.push({ code: "delivery_target", step_id: "limiter" });
+      return ok({ steps, reasons, profile: prof, unavailable_steps: allowAi ? ["apollo_restore"] : [] });
+    },
+    lab_check_delivery: (fmt, ceiling) => ok({ lossy_headroom_warning: String(fmt).toUpperCase().startsWith("MP3") && Number(ceiling) > -1 }),
+    lab_pick_reference: () => ok({ path: "D:/Music/References/Reference_Master.flac" }),
+    lab_pick_plugin: () => ok({ path: "C:/Program Files/Common Files/VST3/FabFilter Pro-Q 3.vst3" }),
+    lab_stem_master_job: (jobId, profileId) => {
+      const j = state.queue.jobs.find((x) => x.id === jobId);
+      lab.master_running = true;
+      lab.master_error = "";
+      push([{ kind: "lab", payload: structuredClone(lab) }]);
+      setTimeout(() => {
+        lab.master_running = false;
+        lab.last_master = {
+          kind: "stem_master", output_path: `D:/Music/Album/separated/${(j?.file || "Track").replace(/\.[^.]+$/, "")}__stem_master.wav`,
+          integrated_lufs: -14.1, true_peak_dbtp: -1.02, input_integrated_lufs: -17.3, duration_sec: 184.5,
+          profile: MOCK_DSP_SCHEMA.en.delivery_profiles.find((p) => p.id === profileId) || null, stems: {},
+        };
+        mixer.title = j?.file || "Track";
+        push([{ kind: "lab", payload: structuredClone(lab) }]);
+      }, 1800);
+      return ok({ output_path: "D:/Music/Album/separated/x__stem_master.wav", plan: {} });
+    },
+    lab_cancel_master: () => { lab.master_running = false; return ok(lab); },
+    mixer_send_to_lab: () => {
+      const path = `D:/Music/Album/separated/${mixer.title || "mix"}__mix_for_master.wav`;
+      lab.analysis_file = path;
+      lab.report = { ...sampleReport, file_path: path };
+      setTimeout(() => push([{ kind: "lab", payload: structuredClone(lab) }]), 300);
+      return ok({ path, lab });
+    },
+    addons_list: () => ok(addons),
+    addons_install: (id) => {
+      const a = addons.addons.find((x) => x.id === id);
+      if (!a) return Promise.resolve({ ok: false, error: { code: "UNKNOWN_ADDON", message: `Unknown add-on: ${id}` } });
+      a.state = "installing";
+      addons.installing = id;
+      addons.log = [];
+      addonCancel = false;
+      push([{ kind: "addon", payload: { kind: "started", addon_id: id } }]);
+      const lines = [`$ uv venv --python ${a.python} --seed venv`, "Using CPython 3.11.9", "Creating virtual environment at: venv", `$ uv pip install ${a.packages.join(" ")}`, "Resolved 14 packages in 1.2s", "Downloaded 14 packages in 3.4s", "Installed 14 packages in 0.8s"];
+      let i = 0;
+      const timer = setInterval(() => {
+        if (addonCancel) {
+          clearInterval(timer);
+          a.state = "not_installed"; addons.installing = null;
+          push([{ kind: "addon", payload: { kind: "done", addon_id: id, ok: false, error: "" } }]);
+          return;
+        }
+        if (i < lines.length) {
+          addons.log.push(lines[i]);
+          push([{ kind: "addon", payload: { kind: "progress", addon_id: id, line: lines[i] } }]);
+          i++;
+          return;
+        }
+        clearInterval(timer);
+        a.state = "ready"; addons.installing = null;
+        push([{ kind: "addon", payload: { kind: "done", addon_id: id, ok: true, error: "" } }]);
+      }, 450);
+      return ok(addons);
+    },
+    addons_cancel: () => { addonCancel = true; return ok(addons); },
+    addons_uninstall: (id) => { const a = addons.addons.find((x) => x.id === id); if (a) a.state = "not_installed"; return ok(addons); },
     bench_state: () => ok(bench),
     bench_pick_input: () => ok(bench),
     bench_set_input: (p) => { bench.input_file = String(p || bench.input_file); return ok(bench); },

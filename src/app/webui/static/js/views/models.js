@@ -1,7 +1,7 @@
 // MODELS page: filters | catalog table | detail card.
 
 import { act } from "../actions.js";
-import { closeModal, h, meter, mount, panel, row, select, showModal, toast, toggle } from "../dom.js";
+import { closeModal, h, meter, mount, panel, row, select, showMenuAt, showModal, toast, toggle } from "../dom.js";
 import { store, t } from "../store.js";
 
 const ui = { query: "", installedOnly: false, favoritesOnly: false, arch: "", sel: null, sort: "name" };
@@ -126,6 +126,77 @@ function openEditLocalModal(m) {
   });
   nameIn.focus();
   nameIn.select();
+}
+
+async function useModel(m) {
+  if (await act("select_model", m.id)) { await loadModels(); rerender(); }
+}
+
+async function startVerify(m) {
+  const res = await act("verify_model", m.id);
+  if (res && !store.verify) onVerifyEvent({ kind: "started", model_id: m.id, fraction: 0, detail: "" });
+}
+
+/** One primary action per card: download when missing, otherwise use (or show it is active). */
+function primaryAction(m, current, downloading) {
+  if (!m.installed) {
+    return downloading
+      ? h("button", { type: "button", onclick: async () => { await act("cancel_download", m.id); await loadModels(); rerender(); } }, t("web.btn_cancel", "Cancel"))
+      : h("button", { class: "primary", type: "button", onclick: async () => { await act("download_models", [m.id]); await loadModels(); rerender(); } }, t("web.btn_download", "Download"));
+  }
+  return h("button", { class: "primary", type: "button", disabled: current, onclick: () => useModel(m) },
+    current ? `✓ ${t("web.status_active", "Active")}` : t("web.btn_use_model", "Use model"));
+}
+
+/** Secondary and maintenance actions live in the "⋯" menu. */
+function modelMenuItems(m, current) {
+  const items = [];
+  if (!m.installed && !current) items.push({ label: t("web.btn_use_model", "Use model"), onClick: () => useModel(m) });
+  if (m.installed) {
+    items.push({ label: t("web.btn_verify", "Verify"), disabled: Boolean(store.verify), onClick: () => startVerify(m) });
+  }
+  if (m.source === "local") {
+    items.push({ label: t("model_dialog.btn_edit_local", "Edit Local...").replace(/\.\.\.$|…$/, ""), onClick: () => openEditLocalModal(m) });
+  }
+  const danger = [];
+  if (m.can_delete) {
+    danger.push({
+      label: t("web.btn_delete_cache", "Delete cache"), danger: true,
+      onClick: () => confirmActionModal(
+        t("web.confirm_delete_title", "Confirm Deletion"),
+        t("model_dialog.confirm_delete_body", "Delete cached files for {name} ({size})?", { name: m.name, size: `${m.managed_mb} MB` }),
+        t("web.btn_delete_cache", "Delete cache"),
+        true,
+        async () => {
+          const res = await act("delete_model_cache", m.id);
+          if (res?.catalog) store.models = res.catalog;
+          rerender();
+        },
+      ),
+    });
+  }
+  if (m.source === "local") {
+    danger.push({
+      label: t("web.btn_remove_local", "Remove local"), danger: true,
+      onClick: () => confirmActionModal(
+        t("web.confirm_delete_title", "Confirm Deletion"),
+        m.name,
+        t("web.btn_remove_local", "Remove local"),
+        true,
+        async () => {
+          const res = await act("remove_local_model", m.id);
+          if (res?.catalog) store.models = res.catalog;
+          rerender();
+        },
+      ),
+    });
+  }
+  if (danger.length) {
+    if (items.length) items.push("-");
+    items.push(...danger);
+  }
+  if (!items.length) items.push({ label: "—", disabled: true, onClick: () => {} });
+  return items;
 }
 
 function confirmActionModal(title, bodyText, confirmLabel, danger, onConfirm) {
@@ -256,69 +327,132 @@ function detail(m, s) {
       m.notes ? h("div", { class: "notes" }, m.notes) : null,
       verifyBox(m),
       h("div", { class: "actions" },
-        h("button", {
-          class: "primary", type: "button", disabled: current,
-          onclick: async () => { if (await act("select_model", m.id)) { await loadModels(); rerender(); } },
-        }, current ? `✓ ${t("web.status_active", "Active")}` : t("web.btn_use_model", "Use model")),
-        !m.installed
-          ? downloading
-            ? h("button", { type: "button", onclick: async () => { await act("cancel_download", m.id); await loadModels(); rerender(); } }, t("web.btn_cancel", "Cancel"))
-            : h("button", { type: "button", onclick: async () => { await act("download_models", [m.id]); await loadModels(); rerender(); } }, t("web.btn_download", "Download"))
-          : store.verify?.model_id === m.id
-            ? h("button", { type: "button", onclick: () => act("cancel_verify") }, t("model_dialog.btn_cancel_verify", "Cancel Verify"))
-            : h("button", {
-                type: "button",
-                disabled: Boolean(store.verify),
-                onclick: async () => {
-                  const res = await act("verify_model", m.id);
-                  if (res && !store.verify) onVerifyEvent({ kind: "started", model_id: m.id, fraction: 0, detail: "" });
-                },
-              }, t("web.btn_verify", "Verify")),
-        m.can_delete
-          ? h("button", {
-              type: "button", class: "danger",
-              onclick: () => confirmActionModal(
-                t("web.confirm_delete_title", "Confirm Deletion"),
-                t("model_dialog.confirm_delete_body", "Delete cached files for {name} ({size})?", { name: m.name, size: `${m.managed_mb} MB` }),
-                t("web.btn_delete_cache", "Delete cache"),
-                true,
-                async () => {
-                  const res = await act("delete_model_cache", m.id);
-                  if (res?.catalog) store.models = res.catalog;
-                  rerender();
-                },
-              ),
-            }, t("web.btn_delete_cache", "Delete cache"))
+        primaryAction(m, current, downloading),
+        store.verify?.model_id === m.id
+          ? h("button", { type: "button", onclick: () => act("cancel_verify") }, t("model_dialog.btn_cancel_verify", "Cancel Verify"))
           : null,
-        m.source === "local"
-          ? h("button", { type: "button", onclick: () => openEditLocalModal(m) }, t("model_dialog.btn_edit_local", "Edit Local...").replace(/\.\.\.$|…$/, ""))
-          : null,
-        m.source === "local"
-          ? h("button", {
-              type: "button", class: "danger",
-              onclick: () => confirmActionModal(
-                t("web.confirm_delete_title", "Confirm Deletion"),
-                m.name,
-                t("web.btn_remove_local", "Remove local"),
-                true,
-                async () => {
-                  const res = await act("remove_local_model", m.id);
-                  if (res?.catalog) store.models = res.catalog;
-                  rerender();
-                },
-              ),
-            }, t("web.btn_remove_local", "Remove local"))
-          : null,
-        h("button", {
-          class: "ghost", type: "button",
-          onclick: async () => { await act("toggle_favorite", m.id); await loadModels(); rerender(); },
-        }, m.favorite ? `☆ ${t("web.btn_unfavorite", "Unfavorite")}` : `★ ${t("web.btn_favorite", "Favorite")}`),
+        h("div", { class: "btnrow", style: { marginTop: "0" } },
+          h("button", {
+            class: "ghost", type: "button", style: { flex: "1" },
+            onclick: async () => { await act("toggle_favorite", m.id); await loadModels(); rerender(); },
+          }, m.favorite ? `☆ ${t("web.btn_unfavorite", "Unfavorite")}` : `★ ${t("web.btn_favorite", "Favorite")}`),
+          h("button", {
+            type: "button", class: "icon", title: t("web.btn_more", "More actions"), "aria-label": t("web.btn_more", "More actions"), "aria-haspopup": "menu",
+            onclick: (e) => showMenuAt(e.currentTarget, modelMenuItems(m, current)),
+          }, "⋯"),
+        ),
       ),
     ),
   );
 }
 
+// ---------------------------------------------------------------- Add-ons
+
+export async function loadAddons() {
+  const res = await act("addons_list");
+  if (res) store.addons = res;
+  return res;
+}
+
+export function onAddonEvent(p) {
+  if (!store.addons) return;
+  if (p.kind === "progress") {
+    store.addons.log = [...(store.addons.log || []), p.line].slice(-12);
+    const box = document.querySelector("#page-models .addon-log");
+    if (box) { box.textContent = store.addons.log.join("\n"); box.scrollTop = box.scrollHeight; }
+    return;
+  }
+  if (p.kind === "done") {
+    if (p.ok) toast(t("web.addon_installed", "Add-on installed: {id}", { id: p.addon_id }));
+    else if (p.error) toast(p.error, "error");
+  }
+  void loadAddons().then(() => store.page === "models" && rerender());
+}
+
+function addonCard(a, data) {
+  const stateText = {
+    not_installed: t("web.addon_not_installed", "Not installed"),
+    installing: t("web.addon_installing", "Installing…"),
+    ready: t("web.addon_ready", "Ready"),
+    error: t("web.addon_error", "Error"),
+  }[a.state] || a.state;
+  const stateCls = a.state === "ready" ? "st-ok" : a.state === "installing" ? "st-run" : a.state === "error" ? "st-err" : "dim";
+  const busy = Boolean(data.installing);
+  let action;
+  if (a.state === "installing") {
+    action = h("button", { type: "button", class: "danger", onclick: () => act("addons_cancel") }, t("web.btn_cancel", "Cancel"));
+  } else if (a.state === "ready") {
+    action = h("button", {
+      type: "button", class: "danger",
+      onclick: () => confirmActionModal(
+        t("web.confirm_delete_title", "Confirm Deletion"),
+        t("web.addon_uninstall_body", "Remove {name} and its environment ({path})?", { name: a.name, path: a.path }),
+        t("web.btn_uninstall", "Uninstall"),
+        true,
+        async () => { const r = await act("addons_uninstall", a.id); if (r) { store.addons = r; rerender(); } },
+      ),
+    }, t("web.btn_uninstall", "Uninstall"));
+  } else {
+    action = h("button", {
+      type: "button", class: "primary", disabled: busy,
+      onclick: () => confirmActionModal(
+        t("web.addon_install_title", "Install add-on"),
+        t("web.addon_install_body", "Download and install {name} (~{size} MB, license {license}) into an isolated environment? Packages: {packages}", {
+          name: a.name, size: a.size_mb, license: a.license, packages: a.packages.join(", "),
+        }),
+        t("web.btn_install", "Install"),
+        false,
+        async () => { const r = await act("addons_install", a.id); if (r) { store.addons = r; rerender(); } },
+      ),
+    }, t("web.btn_install", "Install"));
+  }
+  return h("div", { class: "addon-card" },
+    h("header", {}, h("b", {}, a.name), h("span", { class: stateCls }, stateText), action),
+    h("p", {}, a.description),
+    h("div", { class: "addon-meta" },
+      h("span", { class: a.copyleft ? "tag warn" : "tag" }, a.license),
+      h("span", { class: "tag" }, `~${a.size_mb} MB`),
+      h("span", { class: "tag" }, `Python ${a.python}`),
+      ...a.operations.map((op) => h("span", { class: "tag" }, op)),
+      a.needs_ffmpeg ? h("span", { class: data.ffmpeg ? "tag" : "tag warn" }, data.ffmpeg ? "FFmpeg ✓" : t("web.addon_needs_ffmpeg", "Needs FFmpeg in PATH")) : null,
+    ),
+    a.copyleft ? h("p", {}, t("web.addon_gpl_note", "GPL-3.0: installed separately and run out-of-process; it is not bundled with the app.")) : null,
+    a.notes ? h("p", {}, a.notes) : null,
+    a.error ? h("div", { class: "st-err" }, a.error) : null,
+  );
+}
+
+function addonsPanel() {
+  const data = store.addons;
+  if (!data) {
+    void loadAddons().then(() => store.page === "models" && rerender());
+    return panel({ title: t("web.addons_title", "Add-ons") }, h("div", { class: "empty" }, "…"));
+  }
+  return panel({ title: t("web.addons_title", "Add-ons"), sub: t("web.addons_sub", "optional mastering engines") },
+    !data.uv ? h("div", { class: "dim", style: { fontSize: "11px", marginBottom: "6px" } }, t("web.addons_no_uv", "uv not found: falls back to python -m venv + pip (slower).")) : null,
+    data.addons.map((a) => addonCard(a, data)),
+    (data.log || []).length || data.installing ? h("pre", { class: "addon-log" }, (data.log || []).join("\n")) : null,
+  );
+}
+
+function tabSwitch() {
+  const tab = store.modelsTab || "models";
+  const btn = (id, label) => h("button", {
+    type: "button", class: "sm", role: "tab", "aria-selected": String(tab === id),
+    onclick: () => { store.modelsTab = id; rerender(); },
+  }, label);
+  return h("div", { class: "subtabs", role: "tablist" }, btn("models", t("web.nav_models", "Models")), btn("addons", t("web.addons_title", "Add-ons")));
+}
+
 export function renderModels(root, s) {
+  if (store.modelsTab === "addons") {
+    const left = panel({ title: "Filter" }, tabSwitch(),
+      h("div", { class: "dim", style: { fontSize: "11px" } }, t("web.addons_hint", "Add-ons unlock extra LAB steps: Matchering, VST3 plugins and AudioSR. Each lives in its own environment and can be removed at any time.")));
+    const addonsEl = addonsPanel();
+    addonsEl.style.gridColumn = "2 / 4";
+    mount(root, left, addonsEl);
+    return;
+  }
   const data = store.models;
   if (!data) {
     mount(root, panel({ title: t("web.nav_models", "Models") }, h("div", { class: "empty" }, "…")));
@@ -341,6 +475,7 @@ export function renderModels(root, s) {
   });
 
   const filters = panel({ title: "Filter", sub: t("web.models_count_fmt", "{shown} of {total} models", { shown: list.length, total: all.length }) },
+    tabSwitch(),
     h("div", { class: "filters" },
       search,
       h("select", { onchange: (e) => { ui.arch = e.target.value; rerender(); } },

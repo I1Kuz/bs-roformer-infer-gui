@@ -436,6 +436,54 @@ class WebApi:
     def lab_open_result_in_mixer(self, track_index: int = -1) -> dict[str, Any]:
         return _call(lambda: self._controller.lab.open_result_in_mixer(int(track_index)))
 
+    # --- mastering -------------------------------------------------------------------------------
+
+    def lab_dsp_schema(self) -> dict[str, Any]:
+        return _call(self._controller.lab.dsp_schema)
+
+    def lab_suggest_mastering(self, profile_id: str = "streaming", allow_ai: bool = True) -> dict[str, Any]:
+        return _call(lambda: self._controller.lab.suggest_mastering(str(profile_id), allow_ai=bool(allow_ai)))
+
+    def lab_check_delivery(self, export_format: str, ceiling_dbtp: float) -> dict[str, Any]:
+        return _call(lambda: self._controller.lab.check_delivery(str(export_format), float(ceiling_dbtp)))
+
+    def lab_pick_reference(self) -> dict[str, Any]:
+        def _run() -> object:
+            picks = self._dialog("files", multiple=False)
+            return {"path": picks[0]} if picks else None
+
+        return _call(_run)
+
+    def lab_pick_plugin(self) -> dict[str, Any]:
+        def _run() -> object:
+            picks = self._dialog("vst3", multiple=False)
+            return {"path": picks[0]} if picks else None
+
+        return _call(_run)
+
+    def lab_stem_master_job(self, job_id: str, profile_id: str = "streaming") -> dict[str, Any]:
+        return _call(lambda: self._controller.lab.stem_master_job(str(job_id), str(profile_id)))
+
+    def lab_cancel_master(self) -> dict[str, Any]:
+        return _call(self._controller.lab.cancel_master)
+
+    def mixer_send_to_lab(self) -> dict[str, Any]:
+        return _call(self._controller.lab.send_mix_to_lab)
+
+    # --- add-ons ---------------------------------------------------------------------------------
+
+    def addons_list(self) -> dict[str, Any]:
+        return _call(self._controller.list_addons)
+
+    def addons_install(self, addon_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.install_addon(addon_id))
+
+    def addons_cancel(self) -> dict[str, Any]:
+        return _call(self._controller.cancel_addon_install)
+
+    def addons_uninstall(self, addon_id: str) -> dict[str, Any]:
+        return _call(lambda: self._controller.uninstall_addon(addon_id))
+
     # --- bench -----------------------------------------------------------------------------------
 
     def bench_state(self) -> dict[str, Any]:
@@ -510,6 +558,13 @@ class WebApi:
                 webview.FileDialog.OPEN,
                 allow_multiple=False,
                 file_types=("Checkpoints (*.safetensors;*.ckpt;*.pth;*.pt;*.th)", "All files (*.*)"),
+                **kwargs,
+            )
+        elif kind == "vst3":
+            res = self._window.create_file_dialog(
+                webview.FileDialog.OPEN,
+                allow_multiple=False,
+                file_types=("VST3 plugins (*.vst3)", "All files (*.*)"),
                 **kwargs,
             )
         elif kind == "config":

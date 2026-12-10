@@ -3,6 +3,7 @@
 import { act } from "../actions.js";
 import { fmtTimecode, h, mount, panel, select, toast, toggle } from "../dom.js";
 import { t } from "../store.js";
+import { suggestWhenAnalyzed } from "./lab.js";
 
 const ui = { exportFmt: null, draggingMaster: false, draggingTrack: null };
 let refs = null;
@@ -310,6 +311,17 @@ export function renderMixer(root, s) {
     h("div", { class: "mini" }, t("web.export_format_label", "Export codec")),
     select(ui.exportFmt, codecs, (v) => { ui.exportFmt = v; }, { style: { width: "100%" } }),
     exportBtn,
+    h("button", {
+      type: "button", style: { width: "100%", marginTop: "6px" }, disabled: !m.has_session || Boolean(m.exporting),
+      title: t("web.master_mix_hint", "Render this balance to 32-bit float and open it in LAB with a suggested master chain"),
+      onclick: async () => {
+        const res = await act("mixer_send_to_lab");
+        if (res?.path) {
+          suggestWhenAnalyzed(res.path);
+          window.__bsrNav?.("lab");
+        }
+      },
+    }, t("web.btn_master_mix", "Master This Mix →")),
     h("div", { class: "mix-hint" }, t("web.mix_hint_ab", "Space: Play/Pause · Click waveform to seek · Double-click fader to reset")),
   );
 

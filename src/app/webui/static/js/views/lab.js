@@ -4,13 +4,20 @@ import { act } from "../actions.js";
 import { closeModal, h, meter, mount, panel, row, select, showModal, toast, toggle } from "../dom.js";
 import { notify, store, t } from "../store.js";
 import { navigate } from "../main.js";
+import { describeParams, loadDspSchema, openDspStepEditor, opLabel } from "./dsp_editor.js";
 
 const ui = {
   presetId: null,
   steps: [],
   validation: null,
   quickDsp: { trim: false, norm: true, normLufs: "-14.0", hp: false, hpHz: "80", gate: false, gateDb: "-45" },
+  profile: "streaming",
+  allowAi: true,
+  suggestion: null, // { reasons, unavailable_steps, profile }
+  pendingSuggestFor: "",
 };
+
+const BAND_KEYS = ["sub", "low", "low_mid", "high_mid", "presence", "air"];
 
 function labState(s) {
   return s?.lab || {
@@ -109,54 +116,29 @@ function openAddModelModal() {
   });
 }
 
+async function validateWithStep(mutate) {
+  const before = structuredClone(ui.steps);
+  mutate();
+  const preset = (store.chainsData?.chains || []).find((c) => c.id === ui.presetId);
+  const check = await act("lab_validate_chain", buildSpecPayload(preset?.id || "custom_chain", preset?.name || "Custom Chain"));
+  if (!check) { ui.steps = before; return false; }
+  ui.validation = check;
+  rerender();
+  return true;
+}
+
 function openAddDspModal() {
-  const ops = labState(store.state).dsp_operations;
-  let op = ops[1] || ops[0];
-  const p1Input = h("input", { type: "number", step: "0.5", value: "-14.0" });
-  const p2Input = h("input", { type: "number", step: "0.5", value: "-1.0" });
-  const p1Lbl = h("span", {}, "Target LUFS");
-  const p2Lbl = h("span", {}, "True Peak Ceiling");
+  void openDspStepEditor(null, (dsp) => validateWithStep(() => {
+    ui.steps.push({ kind: "dsp", step_id: nextStepId(dsp.operation), dsp });
+  }));
+}
 
-  const syncDefaults = () => {
-    if (op === "trim_silence") { p1Lbl.textContent = "Threshold (dBFS)"; p1Input.value = "-50.0"; p2Lbl.textContent = "Pad (ms)"; p2Input.value = "50"; }
-    else if (op === "loudness_normalize") { p1Lbl.textContent = "Target LUFS"; p1Input.value = "-14.0"; p2Lbl.textContent = "True Peak Ceiling"; p2Input.value = "-1.0"; }
-    else if (op === "highpass") { p1Lbl.textContent = "Cutoff (Hz)"; p1Input.value = "80"; p2Lbl.textContent = "Remove DC (1/0)"; p2Input.value = "1"; }
-    else { p1Lbl.textContent = "Threshold (dBFS)"; p1Input.value = "-45"; p2Lbl.textContent = "Range (dB)"; p2Input.value = "-24"; }
-  };
-
-  showModal({
-    title: t("lab.btn_add_dsp", "+ DSP Step"),
-    sub: "cpu dsp",
-    body: [
-      h("div", { class: "row" }, h("span", {}, "Operation"), select(op, ops, (v) => { op = v; syncDefaults(); })),
-      h("div", { class: "row" }, p1Lbl, p1Input),
-      h("div", { class: "row" }, p2Lbl, p2Input),
-    ],
-    actions: [
-      h("button", { type: "button", class: "ghost", onclick: closeModal }, t("web.modal_cancel", "Cancel")),
-      h("button", {
-        type: "button", class: "primary",
-        onclick: async () => {
-          const v1 = Number(p1Input.value);
-          const v2 = Number(p2Input.value);
-          let params;
-          if (op === "trim_silence") params = { threshold_db: v1, pad_ms: v2, fade_ms: 15, mode: "both" };
-          else if (op === "loudness_normalize") params = { target_lufs: v1, true_peak_ceiling_dbtp: v2 };
-          else if (op === "highpass") params = { cutoff_hz: v1, remove_dc: Boolean(v2) };
-          else params = { threshold_db: v1, range_db: v2, attack_ms: 5, release_ms: 80 };
-          const step = { kind: "dsp", step_id: nextStepId("dsp"), dsp: { operation: op, params } };
-          ui.steps.push(step);
-          const preset = (store.chainsData?.chains || []).find((c) => c.id === ui.presetId);
-          const spec = buildSpecPayload(preset?.id || "custom_chain", preset?.name || "Custom Chain");
-          const check = await act("lab_validate_chain", spec);
-          if (!check) { ui.steps.pop(); return; }
-          ui.validation = check;
-          closeModal();
-          rerender();
-        },
-      }, t("web.modal_confirm", "Add step")),
-    ],
-  });
+function openEditDspModal(index) {
+  const step = ui.steps[index];
+  if (!step || step.kind !== "dsp") return;
+  void openDspStepEditor(step.dsp, (dsp) => validateWithStep(() => {
+    ui.steps[index] = { ...step, dsp };
+  }));
 }
 
 function openSavePresetModal() {
@@ -202,6 +184,10 @@ function analyzerPanel(s, ls) {
     clipping: r ? t("lab.warn_clipping_fmt", "Clipping ({count})", { count: r.clipped_samples }) : "Clipping",
     dc_offset: t("lab.warn_dc", "DC offset"),
     edge_silence: t("lab.warn_silence", "Edge silence"),
+    over_compressed: t("web.warn_over_compressed", "Over-compressed"),
+    phase_issue: t("web.warn_phase", "Phase problem"),
+    lossy_rolloff: t("web.warn_lossy", "Lossy high-cut"),
+    sub_rumble: t("web.warn_rumble", "Sub rumble"),
   };
 
   const quick = ui.quickDsp;
@@ -232,6 +218,10 @@ function analyzerPanel(s, ls) {
           row(t("web.bpm_label", "Tempo"), `${r.bpm.toFixed(1)}${r.bpm_uncertain ? " ?" : ""} BPM`),
           row(t("web.key_label", "Key"), `${r.musical_key} (${r.camelot_key})`),
           row(t("web.silence_label", "Silence"), `${r.leading_silence_sec.toFixed(2)}s / ${r.trailing_silence_sec.toFixed(2)}s`),
+          row(t("web.crest_label", "Crest / PLR"), `${(r.crest_factor_db ?? 0).toFixed(1)} dB / ${(r.plr_lu ?? 0).toFixed(1)} LU`),
+          row(t("web.stereo_label", "Correlation / Width"), `${(r.stereo_correlation ?? 1).toFixed(2)} / ${(r.stereo_width_ratio ?? 0).toFixed(2)}`),
+          row(t("web.rolloff_label", "HF roll-off"), r.high_freq_rolloff_hz ? `${(r.high_freq_rolloff_hz / 1000).toFixed(1)} kHz` : "—"),
+          spectrumBars(r),
           (r.warnings || []).length
             ? h("div", { class: "lab-warns" }, r.warnings.map((w) => h("span", { class: "tag warn" }, warnText[w] || w)))
             : h("div", { class: "lab-warns" }, h("span", { class: "tag" }, "✓ Clean dynamics")),
@@ -259,6 +249,124 @@ function analyzerPanel(s, ls) {
   );
 }
 
+function spectrumBars(r) {
+  const levels = r.band_levels_db || [];
+  if (levels.length !== 6) return null;
+  const labels = {
+    sub: t("web.band_sub", "Sub"), low: t("web.band_low", "Low"), low_mid: t("web.band_low_mid", "Lo-Mid"),
+    high_mid: t("web.band_high_mid", "Hi-Mid"), presence: t("web.band_presence", "Pres"), air: t("web.band_air", "Air"),
+  };
+  return h("div", { class: "spectrum", role: "img", "aria-label": t("web.spectrum_label", "Spectrum balance") },
+    ...levels.map((db, i) => {
+      const frac = Math.max(0.03, Math.min(1, (db + 48) / 48));
+      return h("div", { class: "spec-col", title: `${labels[BAND_KEYS[i]]}: ${db.toFixed(1)} dB` },
+        h("div", { class: "spec-bar" }, h("i", { style: { height: `${(frac * 100).toFixed(1)}%` } })),
+        h("small", {}, labels[BAND_KEYS[i]]),
+      );
+    }));
+}
+
+const REASON_TEXT = {
+  clipped_or_overcompressed: ["web.reason_delimit", "Clipped or crushed: de-limit first"],
+  lossy_rolloff: ["web.reason_lossy", "Lossy high-cut: restore with Apollo"],
+  edge_silence: ["web.reason_silence", "Silence at the edges"],
+  dc_or_rumble: ["web.reason_rumble", "DC offset or sub rumble"],
+  tonal_balance: ["web.reason_tone", "Tonal balance correction"],
+  very_dynamic: ["web.reason_dynamic", "Very dynamic: gentle glue"],
+  phase_issue: ["web.reason_phase", "Out-of-phase stereo: narrow"],
+  mono_bass: ["web.reason_mono_bass", "Mono low end"],
+  delivery_target: ["web.reason_target", "Hit the delivery loudness"],
+};
+
+async function runSuggest() {
+  const res = await act("lab_suggest_mastering", ui.profile, ui.allowAi);
+  if (!res) return;
+  await loadDspSchema();
+  ui.presetId = null;
+  ui.steps = structuredClone(res.steps || []);
+  ui.suggestion = res;
+  await revalidateCurrent();
+  rerender();
+}
+
+function lastLimiterCeiling() {
+  for (let i = ui.steps.length - 1; i >= 0; i--) {
+    const st = ui.steps[i];
+    if (st.kind === "dsp" && st.dsp?.operation === "true_peak_limiter") return Number(st.dsp.params?.ceiling_dbtp ?? -1);
+  }
+  return null;
+}
+
+function masteringPanel(s, ls) {
+  const profiles = ls.delivery_profiles || [];
+  const profOpts = profiles.map((p) => ({ value: p.id, label: `${p.label} · ${p.target_lufs} LUFS / ${p.ceiling_dbtp} dBTP` }));
+  const fmt = String(store.state?.settings?.export_format || "");
+  const ceiling = lastLimiterCeiling();
+  const lossyWarn = fmt.toUpperCase().startsWith("MP3") && ceiling !== null && ceiling > -1.0;
+  const sugg = ui.suggestion;
+  const lm = ls.last_master;
+  return panel({
+    title: t("web.panel_mastering", "Mastering"),
+    sub: t("web.panel_mastering_sub", "auto-suggest & reference"),
+    live: Boolean(ls.master_running),
+  },
+    h("div", { class: "row" }, h("span", {}, t("web.delivery_profile", "Delivery")), select(ui.profile, profOpts, (v) => { ui.profile = v; })),
+    h("div", { class: "row" }, h("span", {}, t("web.allow_ai_restore", "AI restoration steps")), toggle(ui.allowAi, (v) => { ui.allowAi = v; })),
+    h("div", { class: "btnrow" },
+      h("button", {
+        type: "button", class: "primary", style: { flex: "1" }, disabled: !ls.report,
+        title: ls.report ? "" : t("web.suggest_needs_analysis", "Analyze a track first"),
+        onclick: runSuggest,
+      }, t("web.btn_auto_suggest", "Auto-Suggest")),
+      h("button", {
+        type: "button", style: { flex: "1" },
+        onclick: async () => {
+          const pick = await act("lab_pick_reference");
+          if (!pick?.path) return;
+          const prof = profiles.find((p) => p.id === ui.profile);
+          await validateWithStep(() => {
+            ui.steps = ui.steps.filter((st) => !(st.kind === "dsp" && st.dsp?.operation === "true_peak_limiter"));
+            ui.steps.push({
+              kind: "dsp", step_id: nextStepId("reference_master"),
+              dsp: { operation: "reference_master", params: { reference_path: pick.path, ceiling_dbtp: prof?.ceiling_dbtp ?? -1 } },
+            });
+          });
+        },
+      }, t("web.btn_reference", "Match Reference…")),
+    ),
+    sugg
+      ? h("div", { class: "suggest-box" },
+          h("div", { class: "mini" }, t("web.suggest_title", "Why these steps")),
+          ...(sugg.reasons || []).map((r) => {
+            const [key, fb] = REASON_TEXT[r.code] || ["", r.code];
+            return h("div", { class: "suggest-reason" }, h("b", {}, "›"), key ? t(key, fb) : fb);
+          }),
+          (sugg.unavailable_steps || []).length
+            ? h("div", { class: "dim" }, t("web.suggest_unavailable", "Skipped (model not in catalog): {steps}", { steps: sugg.unavailable_steps.join(", ") }))
+            : null,
+        )
+      : null,
+    lossyWarn ? h("div", { class: "tag warn", style: { display: "block", marginTop: "6px" } }, t("web.warn_lossy_headroom", "MP3 export: keep the ceiling at -1 dBTP or lower to avoid clipping after encoding.")) : null,
+    ls.master_running
+      ? h("div", { style: { marginTop: "8px" } },
+          meter(t("web.stem_mastering", "Stem mastering…"), "", 0.5, "solid"),
+          h("button", { type: "button", class: "danger", style: { width: "100%", marginTop: "6px" }, onclick: () => act("lab_cancel_master") }, t("web.btn_cancel", "Cancel")),
+        )
+      : null,
+    ls.master_error ? h("div", { class: "st-err", style: { marginTop: "6px" } }, ls.master_error) : null,
+    lm
+      ? h("div", { class: "lab-result-item" },
+          h("b", { title: lm.output_path }, lm.output_path.split(/[\\/]/).pop()),
+          h("div", {}, `${Number(lm.integrated_lufs).toFixed(1)} LUFS · ${Number(lm.true_peak_dbtp).toFixed(2)} dBTP`),
+          h("div", { class: "btnrow", style: { marginTop: "4px" } },
+            h("button", { type: "button", onclick: () => navigate("mixer") }, t("web.btn_listen_mixer", "Listen in Mixer")),
+            h("button", { type: "button", class: "ghost", onclick: () => act("lab_analyze", lm.output_path) }, t("lab.btn_analyze", "Analyze")),
+          ),
+        )
+      : null,
+  );
+}
+
 function pipelinePanel() {
   const cdata = store.chainsData;
   if (!cdata) {
@@ -266,7 +374,7 @@ function pipelinePanel() {
     return panel({ title: t("web.panel_chain", "Pipeline"), sub: t("web.panel_chain_sub", "multi-step builder") }, h("div", { class: "empty" }, "…"));
   }
   const chains = cdata.chains || [];
-  if (!ui.presetId && chains.length) {
+  if (!ui.presetId && !ui.suggestion && chains.length) {
     ui.presetId = chains[0].id;
     ui.steps = structuredClone(chains[0].steps || []);
     ui.validation = chains[0].validation || null;
@@ -278,6 +386,7 @@ function pipelinePanel() {
     value: c.id,
     label: c.builtin ? c.name : `${c.name} (${t("web.chain_custom_badge", "Custom")})`,
   }));
+  if (!ui.presetId) presetOpts.unshift({ value: "", label: `— ${t("web.suggested_chain", "Suggested chain (not saved)")} —` });
 
   const stepRows = ui.steps.map((step, i) => {
     const st = (val.step_statuses || [])[i];
@@ -287,10 +396,10 @@ function pipelinePanel() {
       : st?.status === "missing"
         ? h("span", { class: "tag warn" }, t("lab.status_missing", "Missing"))
         : h("span", { class: "tag" }, t("lab.status_ready", "Ready"));
-    const title = st?.display_target || (step.kind === "separate" ? step.model_id : step.dsp?.operation);
+    const title = step.kind === "separate" ? (st?.display_target || step.model_id) : opLabel(step.dsp?.operation);
     const desc = step.kind === "separate"
       ? `stem=${step.stem_selector}`
-      : Object.entries(step.dsp?.params || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+      : describeParams(step.dsp?.operation, step.dsp?.params);
 
     return h("div", { class: `lab-step ${statusCls}` },
       h("div", { class: "lab-step-top" },
@@ -298,6 +407,9 @@ function pipelinePanel() {
         h("span", { class: `lab-step-kind ${step.kind}` }, step.kind === "separate" ? "AI" : "DSP"),
         h("div", { class: "lab-step-main" }, h("b", { title }, title), h("small", { title: desc }, desc)),
         statusTag,
+        step.kind === "dsp"
+          ? h("button", { type: "button", class: "icon", title: t("web.dsp_edit_title", "Edit DSP Step"), "aria-label": t("web.dsp_edit_title", "Edit DSP Step"), onclick: () => openEditDspModal(i) }, "✎")
+          : null,
         h("button", {
           type: "button", class: "icon", disabled: i === 0,
           onclick: async () => {
@@ -338,6 +450,7 @@ function pipelinePanel() {
         ui.presetId = chosen.id;
         ui.steps = structuredClone(chosen.steps || []);
         ui.validation = chosen.validation || null;
+        ui.suggestion = null;
         rerender();
       }),
       h("button", { type: "button", onclick: openSavePresetModal }, t("lab.btn_save_preset", "Save...")),
@@ -357,6 +470,12 @@ function pipelinePanel() {
       }, t("lab.btn_delete_preset", "Delete")),
     ),
     activePreset?.description ? h("div", { class: "dim", style: { marginBottom: "8px", fontSize: "11px" } }, activePreset.description) : null,
+    (val.missing_addons || []).length
+      ? h("div", { class: "tag warn", style: { display: "block", marginBottom: "6px" } },
+          t("web.addons_missing", "Install add-on(s) first: {list}", { list: val.missing_addons.join(", ") }),
+          " ",
+          h("a", { href: "#", onclick: (e) => { e.preventDefault(); store.modelsTab = "addons"; navigate("models"); } }, t("web.open_addons", "Open Add-ons")))
+      : null,
     h("div", { class: "lab-steps" }, stepRows.length ? stepRows : h("div", { class: "empty" }, "Add steps below")),
     h("div", { class: "btnrow" },
       h("button", { type: "button", onclick: openAddModelModal }, t("lab.btn_add_model", "+ AI Model Step")),
@@ -435,5 +554,17 @@ function runnerPanel(s, ls) {
 export function renderLab(root, s) {
   if (!s) return;
   const ls = labState(s);
-  mount(root, analyzerPanel(s, ls), pipelinePanel(), runnerPanel(s, ls));
+  if (!store.dspSchema || store.dspSchemaLang !== (s.language || "en")) void loadDspSchema().then(() => store.page === "lab" && rerender());
+  if (ui.pendingSuggestFor && ls.report && !ls.analyzing && ls.report.file_path && ls.analysis_file
+      && ls.analysis_file.toLowerCase() === ui.pendingSuggestFor.toLowerCase()) {
+    ui.pendingSuggestFor = "";
+    void runSuggest();
+  }
+  mount(root, analyzerPanel(s, ls), pipelinePanel(), h("div", { class: "lab-col" }, masteringPanel(s, ls), runnerPanel(s, ls)));
+}
+
+/** Called after "Master This Mix" / "Stem Master": suggest a chain once the analysis of ``path`` lands. */
+export function suggestWhenAnalyzed(path, profile) {
+  ui.pendingSuggestFor = String(path || "");
+  if (profile) ui.profile = profile;
 }

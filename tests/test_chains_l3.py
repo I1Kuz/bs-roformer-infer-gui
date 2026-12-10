@@ -178,17 +178,19 @@ if __name__ == "__main__":
 def test_builtin_chains_load_and_static_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
     presets = load_builtin_chains()
-    assert len(presets) == 4
+    assert len(presets) == 8
     assert all(p.keep_intermediate is False and p.batch_by_stage is True for p in presets)
 
     mgr = ModelManager()
     for chain in presets:
         rep = validate_chain_spec(chain, mgr, offline_mode=False)
         assert rep.errors == (), f"Preset {chain.id} has static errors: {rep.errors}"
-        assert len(rep.missing_model_ids) >= 1
-
         offline_rep = validate_chain_spec(chain, mgr, offline_mode=True)
-        assert not offline_rep.valid
+        if any(isinstance(st, SeparateStep) for st in chain.steps):
+            assert len(rep.missing_model_ids) >= 1
+            assert not offline_rep.valid
+        else:  # DSP-only mastering presets need no downloads and work offline
+            assert rep.missing_model_ids == () and offline_rep.valid
 
     # Invalid step construction / validation catches.
     with pytest.raises(ContractValidationError):

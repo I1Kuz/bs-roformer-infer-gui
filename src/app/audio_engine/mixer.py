@@ -245,7 +245,7 @@ class StemMixerEngine:
         weights: dict[str, float] = {ch.spec.track_id: 0.0 for ch in self._channels}
         has_orig = any(ch.spec.kind == "original" for ch in self._channels)
         if self._ab_mode == "original" and has_orig:
-            orig_scale = self._attenuation_factor if self._level_match else 1.0
+            orig_scale = min(1.0, self._attenuation_factor) if self._level_match else 1.0
             for ch in self._channels:
                 if ch.spec.kind == "original":
                     weights[ch.spec.track_id] = ch.spec.gain * orig_scale
@@ -253,12 +253,15 @@ class StemMixerEngine:
 
         non_orig = [ch for ch in self._channels if ch.spec.kind != "original"]
         any_solo = any(ch.spec.solo for ch in non_orig)
+        # attenuation_factor > 1 means the processed side is louder than the original (e.g. a master):
+        # level-match by turning the processed side down instead of boosting the original into clipping.
+        mix_scale = 1.0 / self._attenuation_factor if self._level_match and has_orig and self._attenuation_factor > 1.0 else 1.0
         for ch in non_orig:
             if ch.spec.mute:
                 continue
             if any_solo and not ch.spec.solo:
                 continue
-            weights[ch.spec.track_id] = ch.spec.gain
+            weights[ch.spec.track_id] = ch.spec.gain * mix_scale
         return weights
 
     def set_playing(self, playing: bool) -> None:
@@ -421,10 +424,11 @@ class StemMixerEngine:
             n = self._total_frames
             sr = self._sample_rate
             master = self._master_gain
-            saved_ab = self._ab_mode
-            self._ab_mode = "mix"
+            saved_ab, saved_lm = self._ab_mode, self._level_match
+            # Level match is a listening aid only: the exported file keeps the processed side's real level.
+            self._ab_mode, self._level_match = "mix", False
             weights = self._compute_weights_locked()
-            self._ab_mode = saved_ab
+            self._ab_mode, self._level_match = saved_ab, saved_lm
             channels = [(ch.data, weights.get(ch.spec.track_id, 0.0)) for ch in self._channels]
 
         mix = np.zeros((n, 2), dtype=np.float32)

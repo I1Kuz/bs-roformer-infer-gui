@@ -44,6 +44,7 @@ from app.inference.job_builder import (
 from app.inference.options import allowed_precisions, coerce_precision
 from app.inference.protocol import AudioExportFormat, InferenceDevice
 from app.inference.queue_manager import QueueManager
+from app.models.addons import AddonError, AddonManager
 from app.models.benchmarks import BenchmarkStore
 from app.models.contracts import ModelSource, ModelSpec
 from app.models.download_queue import DownloadEvent, DownloadQueue
@@ -165,12 +166,14 @@ class AppController:
             client=player_client,
             emit=self._emit,
         )
+        self.addons: AddonManager = AddonManager(emit=self._emit)
         self.lab: LabController = LabController(
             settings_manager=self.settings_manager,
             model_manager=self.model_manager,
             queue_manager=self.queue_manager,
             mixer_controller=self.mixer,
             emit=self._emit,
+            addon_ready=self.addons.is_ready,
         )
         self.bench: BenchController = BenchController(
             settings_manager=self.settings_manager,
@@ -190,6 +193,7 @@ class AppController:
         self.mixer.set_emitter(self._emit)
         self.lab.set_emitter(self._emit)
         self.bench.set_emitter(self._emit)
+        self.addons.set_emitter(self._emit)
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         fn = self._emit_fn
@@ -263,11 +267,38 @@ class AppController:
                 return
             self._closed = True
         self.cancel_verify()
+        self.addons.close()
         self.bench.close()
         self.lab.close()
         self.mixer.close()
         self.downloads.close(wait=False)
         self.queue_manager.stop()
+
+    # ------------------------------------------------------------------
+    # Mastering add-ons
+    # ------------------------------------------------------------------
+
+    def list_addons(self) -> dict[str, Any]:
+        return self.addons.list_addons()
+
+    def install_addon(self, addon_id: str) -> dict[str, Any]:
+        if bool(self.settings.offline_mode):
+            raise ControllerError("OFFLINE", "Offline mode is on: add-ons cannot be downloaded")
+        try:
+            return self.addons.install(str(addon_id))
+        except AddonError as exc:
+            raise ControllerError(exc.code, str(exc)) from exc
+
+    def cancel_addon_install(self) -> dict[str, Any]:
+        return self.addons.cancel_install()
+
+    def uninstall_addon(self, addon_id: str) -> dict[str, Any]:
+        try:
+            return self.addons.uninstall(str(addon_id))
+        except AddonError as exc:
+            raise ControllerError(exc.code, str(exc)) from exc
+        except OSError as exc:
+            raise ControllerError("UNINSTALL_FAILED", str(exc)) from exc
 
     # ------------------------------------------------------------------
     # State snapshots

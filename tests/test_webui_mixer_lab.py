@@ -369,7 +369,7 @@ def test_lab_controller_analyze_dsp_chains_and_cancel(tmp_path: Path) -> None:
 
         # Chain validation & CRUD.
         chains = ctl.lab.list_chains()
-        assert len(chains["chains"]) == 4
+        assert len(chains["chains"]) == 8
         assert any(m["id"] == MODEL_ID for m in chains["available_models"])
 
         bad_spec = {

@@ -32,8 +32,8 @@
 ### Границы каждой фазы
 
 - **Фаза 0 (можно начинать сразу)** — исследование `bs-roformer-infer` и `Demucs`, а также изолированный PoC `PyMSS`:
-  - зафиксировать точные версии пакетов, лицензии, совместимость `torch`/`torchaudio` (`cu124` из [pyproject.toml](pyproject.toml) vs `cu128` в документации PyMSS), `uv.lock`;
-  - подтвердить работу тестовых скриптов во внешнем portable runtime ([paths.py](src/app/core/paths.py#L74-L89) и [setup.iss](installer/setup.iss#L9)) на Windows вне репозитория (CUDA + CPU + offline-режим при предзагруженных весах);
+  - зафиксировать точные версии пакетов, лицензии, совместимость `torch`/`torchaudio` (`cu124` из [pyproject.toml](../../pyproject.toml) vs `cu128` в документации PyMSS), `uv.lock`;
+  - подтвердить работу тестовых скриптов во внешнем portable runtime ([paths.py](../../src/app/core/paths.py#L74-L89) и [setup.iss](../../installer/setup.iss#L9)) на Windows вне репозитория (CUDA + CPU + offline-режим при предзагруженных весах);
   - подтвердить фактические параметры `Demucs` (допустимые значения `segment_sec`, длину и выравнивание выхода, нормализацию внутри модели).
 - **Фаза 1** — перенос в код строгих моделей данных, валидаторов и IPC-протокола (`protocol_version = 1`).
 - **Фаза 2** — переход `QueueManager` на неизменяемые снимки `JobRequestSnapshot`, перевод `WorkerClient` на монопольное владение `generation_id`, Job Object на Windows, handshake `READY`.
@@ -540,7 +540,7 @@ class BackendAdapter(Protocol):
 
 ### 6.2. Безопасность импорта локальных моделей (`source == "local"`)
 
-1. Автоматический fallback на `weights_only=False` (как в [worker_process.py](src/app/inference/worker_process.py#L299-L303)) **полностью запрещён** для локальных моделей.
+1. Автоматический fallback на `weights_only=False` (как в [worker_process.py](../../src/app/inference/worker_process.py#L299-L303)) **полностью запрещён** для локальных моделей.
 2. Допустимы только `.safetensors` либо `.ckpt`/`.pth`/`.pt`/`.th`, загружаемые **строго с `weights_only=True`** (при ошибке -> `UNSAFE_CHECKPOINT_PICKLE`).
 3. Конфиги разбираются строго через `yaml.safe_load` / `json.load`.
 4. Валидация совместимости `config + weights` выполняется в изолированном подпроцессе с таймаутом `15s` на CPU.
@@ -564,10 +564,10 @@ class BackendAdapter(Protocol):
 
 ## 7. Зависимости и установленный Windows runtime
 
-Схема дистрибуции ([paths.py](src/app/core/paths.py#L74-L89), [setup.iss](installer/setup.iss#L9)): GUI (`.exe`) и AI runtime (`runtime/python.exe`) разделены.
+Схема дистрибуции ([paths.py](../../src/app/core/paths.py#L74-L89), [setup.iss](../../installer/setup.iss#L9)): GUI (`.exe`) и AI runtime (`runtime/python.exe`) разделены.
 
-1. По итогам Фазы 0 ([PHASE0_FINDINGS.md](PHASE0_FINDINGS.md)) в Фазе 4 добавлены `demucs-infer==4.4.0` + `soxr>=1.2.0` (`torch 2.6.0+cu124`). Перед Фазой 5 проведена сравнительная проверка `pymss==2.5.0` vs `pymss-core==0.1.18`: в `2.5.0` в `model_catalog.json` добавлены полные `sha256` для всех 345 моделей и пакет ставится без конфликтов с `torch 2.6.0+cu124`. В Фазе 5 `bs-roformer-infer` удаляется как дубль и заменяется на `pymss==2.5.0` (с его транзитивным деревом зависимостей для покрытия всех архитектур и моделей очистки/реставрации). Все зависимости фиксируются синхронно в [pyproject.toml](pyproject.toml), [requirements.txt](requirements.txt), `uv.lock` и манифесте `runtime-cu124.zip` ([setup.iss](installer/setup.iss#L9)).
-2. Конфликты `torch`/`torchaudio` (`cu124`) проверены в изолированном `uv.lock` в Фазе 0; при изменении [pyproject.toml](pyproject.toml) в Фазе 4/5 повторяется `uv lock` и проверка в чистом runtime.
+1. По итогам Фазы 0 ([PHASE0_FINDINGS.md](PHASE0_FINDINGS.md)) в Фазе 4 добавлены `demucs-infer==4.4.0` + `soxr>=1.2.0` (`torch 2.6.0+cu124`). Перед Фазой 5 проведена сравнительная проверка `pymss==2.5.0` vs `pymss-core==0.1.18`: в `2.5.0` в `model_catalog.json` добавлены полные `sha256` для всех 345 моделей и пакет ставится без конфликтов с `torch 2.6.0+cu124`. В Фазе 5 `bs-roformer-infer` удаляется как дубль и заменяется на `pymss==2.5.0` (с его транзитивным деревом зависимостей для покрытия всех архитектур и моделей очистки/реставрации). Все зависимости фиксируются синхронно в [pyproject.toml](../../pyproject.toml), [requirements.txt](../../requirements.txt), `uv.lock` и манифесте `runtime-cu124.zip` ([setup.iss](../../installer/setup.iss#L9)).
+2. Конфликты `torch`/`torchaudio` (`cu124`) проверены в изолированном `uv.lock` в Фазе 0; при изменении [pyproject.toml](../../pyproject.toml) в Фазе 4/5 повторяется `uv lock` и проверка в чистом runtime.
 3. Каждая фаза с изменением runtime проверяется запуском собранного приложения на чистой Windows вне `.venv` репозитория (CUDA + CPU + `offline_mode`).
 
 ---

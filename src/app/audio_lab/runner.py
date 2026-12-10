@@ -38,6 +38,7 @@ class DspSubprocessResult:
     true_peak_dbtp: float
     integrated_lufs: float
     steps_applied: int
+    input_integrated_lufs: float = -120.0
 
 
 def _resolve_runtime(python_exe: Path | None, src_dir: Path | None) -> tuple[Path, Path]:
@@ -192,7 +193,10 @@ def run_dsp_subprocess(
         timeout_sec=timeout_sec,
         cancel_event=cancel_event,
     )
-    raw_res = resp.get("result")
+    return _result_from_dict(resp.get("result"))
+
+
+def _result_from_dict(raw_res: object) -> DspSubprocessResult:
     if not isinstance(raw_res, dict):
         raise AudioLabSubprocessError("SUBPROCESS_FAILED", "Missing result payload from DSP runner")
     res = cast(dict[str, object], raw_res)
@@ -204,7 +208,51 @@ def run_dsp_subprocess(
         true_peak_dbtp=float(cast(float | int, res["true_peak_dbtp"])),
         integrated_lufs=float(cast(float | int, res["integrated_lufs"])),
         steps_applied=int(cast(int, res["steps_applied"])),
+        input_integrated_lufs=float(cast(float | int, res.get("input_integrated_lufs", -120.0))),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class StemMasterSubprocessResult:
+    master: DspSubprocessResult
+    processed_stems: dict[str, Path]
+
+
+def run_stem_master_subprocess(
+    stems: dict[str, Path],
+    stem_steps: dict[str, Sequence[DspStepSpec]],
+    bus_steps: Sequence[DspStepSpec],
+    output_path: Path,
+    *,
+    export_format: AudioExportFormat = AudioExportFormat.WAV_24,
+    processed_dir: Path | None = None,
+    original_path: Path | None = None,
+    python_exe: Path | None = None,
+    src_dir: Path | None = None,
+    timeout_sec: float = 900.0,
+    cancel_event: threading.Event | None = None,
+) -> StemMasterSubprocessResult:
+    """Runs stem-aware mastering (per-stem chains + master bus) inside the external runtime."""
+    payload: dict[str, object] = {
+        "stems": {k: str(v.resolve()) for k, v in stems.items()},
+        "stem_steps": {k: [s.to_dict() for s in v] for k, v in stem_steps.items()},
+        "bus_steps": [s.to_dict() for s in bus_steps],
+        "output_path": str(output_path),
+        "processed_dir": str(processed_dir) if processed_dir is not None else None,
+        "original_path": str(original_path) if original_path is not None else None,
+        "export_format": export_format.value,
+    }
+    resp = _run_json_subprocess(
+        "stem_master",
+        payload,
+        python_exe=python_exe,
+        src_dir=src_dir,
+        timeout_sec=timeout_sec,
+        cancel_event=cancel_event,
+    )
+    raw_proc = resp.get("processed_stems", {})
+    proc = {str(k): Path(str(v)) for k, v in cast(dict[str, object], raw_proc).items()} if isinstance(raw_proc, dict) else {}
+    return StemMasterSubprocessResult(master=_result_from_dict(resp.get("result")), processed_stems=proc)
 
 
 def _cli_analyze(req: dict[str, object]) -> dict[str, object]:
@@ -246,14 +294,61 @@ def _cli_dsp(req: dict[str, object]) -> dict[str, object]:
             "true_peak_dbtp": result.true_peak_dbtp,
             "integrated_lufs": result.integrated_lufs,
             "steps_applied": result.steps_applied,
+            "input_integrated_lufs": result.input_integrated_lufs,
         },
     }
 
 
+def _cli_stem_master(req: dict[str, object]) -> dict[str, object]:
+    from app.audio_lab.dsp import run_stem_master_pipeline
+
+    stems_raw = req.get("stems")
+    steps_raw = req.get("stem_steps")
+    bus_raw = req.get("bus_steps")
+    if not isinstance(stems_raw, dict) or not isinstance(steps_raw, dict) or not isinstance(bus_raw, list):
+        raise ValueError("stems / stem_steps / bus_steps payload is malformed")
+    stems = {str(k): Path(str(v)) for k, v in cast(dict[str, object], stems_raw).items()}
+    stem_steps = {
+        str(k): [DspStepSpec.from_dict(item) for item in cast(list[object], v)]
+        for k, v in cast(dict[str, object], steps_raw).items()
+        if isinstance(v, list)
+    }
+    bus = [DspStepSpec.from_dict(item) for item in cast(list[object], bus_raw)]
+    proc_raw = req.get("processed_dir")
+    orig_raw = req.get("original_path")
+    res = run_stem_master_pipeline(
+        stems,
+        stem_steps,
+        bus,
+        Path(str(req["output_path"])),
+        export_format=AudioExportFormat(str(req.get("export_format", AudioExportFormat.WAV_24.value))),
+        processed_dir=Path(proc_raw) if isinstance(proc_raw, str) and proc_raw else None,
+        original_path=Path(orig_raw) if isinstance(orig_raw, str) and orig_raw else None,
+    )
+    m = res.master
+    return {
+        "ok": True,
+        "result": {
+            "output_path": str(m.output_path),
+            "sample_rate": m.sample_rate,
+            "duration_sec": m.duration_sec,
+            "peak_dbfs": m.peak_dbfs,
+            "true_peak_dbtp": m.true_peak_dbtp,
+            "integrated_lufs": m.integrated_lufs,
+            "steps_applied": m.steps_applied,
+            "input_integrated_lufs": m.input_integrated_lufs,
+        },
+        "processed_stems": {k: str(v) for k, v in res.processed_stems.items()},
+    }
+
+
+_CLI_MODES = {"analyze": _cli_analyze, "dsp": _cli_dsp, "stem_master": _cli_stem_master}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(argv) if argv is not None else sys.argv[1:]
-    if not args or args[0] not in ("analyze", "dsp"):
-        print(json.dumps({"ok": False, "code": "INVALID_ARGS", "error": "Usage: runner.py <analyze|dsp>"}))
+    if not args or args[0] not in _CLI_MODES:
+        print(json.dumps({"ok": False, "code": "INVALID_ARGS", "error": "Usage: runner.py <analyze|dsp|stem_master>"}))
         return 2
     mode = args[0]
     try:
@@ -262,7 +357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not isinstance(req, dict):
             raise ValueError("Input JSON must be an object")
         req_dict = cast(dict[str, object], req)
-        response = _cli_analyze(req_dict) if mode == "analyze" else _cli_dsp(req_dict)
+        response = _CLI_MODES[mode](req_dict)
         print(json.dumps(response), flush=True)
         return 0
     except Exception as exc:

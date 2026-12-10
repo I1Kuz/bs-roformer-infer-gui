@@ -7,7 +7,7 @@ import { notify, store, subscribe, t, updateJob } from "./store.js";
 import { renderBench } from "./views/bench.js";
 import { loadChains, renderLab } from "./views/lab.js";
 import { renderMixer, toggleMixerPlay } from "./views/mixer.js";
-import { loadModels, onVerifyEvent, renderModels } from "./views/models.js";
+import { loadModels, onAddonEvent, onVerifyEvent, renderModels } from "./views/models.js";
 import { onDropped, renderSeparate } from "./views/separate.js";
 import { renderPlaceholder, renderSettings } from "./views/settings.js";
 import { renderDock, renderFoot, renderRail } from "./views/shell.js";
@@ -142,6 +142,8 @@ window.__bsrEvents = (batch) => {
       queueChanged = true;
     } else if (kind === "verify") {
       onVerifyEvent(payload);
+    } else if (kind === "addon") {
+      onAddonEvent(payload);
     } else if (kind === "dropped") {
       onDropped(payload);
     } else if (kind === "error") {

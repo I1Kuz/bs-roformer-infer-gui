@@ -1,4 +1,4 @@
-"""CPU DSP audio transformations (trim_silence, loudness_normalize, highpass, noise_gate).
+"""CPU DSP audio transformations (classic clean-up steps + dispatch to mastering / add-on steps).
 
 Runs inside the external Python runtime using ``numpy``, ``scipy``, ``soundfile``,
 and ``soxr``. Every operation accepts stereo ``float32`` arrays ``(N, 2)`` and emits
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -20,7 +20,8 @@ from numpy.typing import NDArray
 
 from app.audio_engine.mixer import decode_audio_file, encode_audio_file
 from app.audio_lab.analyzer import measure_loudness_bs1770, measure_true_peak_dbtp
-from app.audio_lab.contracts import DspStepSpec
+from app.audio_lab.contracts import ADDON_DSP_OPERATIONS, DspStepSpec
+from app.audio_lab.mastering import MasteringError, apply_mastering_step, is_mastering_op
 from app.core.validation import ContractValidationError
 from app.inference.protocol import AudioExportFormat
 
@@ -44,6 +45,7 @@ class DspExecutionResult:
     true_peak_dbtp: float
     integrated_lufs: float
     steps_applied: int
+    input_integrated_lufs: float = -120.0
 
 
 def _ensure_valid_stereo(audio: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -248,6 +250,18 @@ def apply_dsp_step(audio: NDArray[np.float32], sample_rate: int, step: DspStepSp
             attack_ms=float(p["attack_ms"]),
             release_ms=float(p["release_ms"]),
         )
+    if is_mastering_op(step.operation):
+        try:
+            return apply_mastering_step(_ensure_valid_stereo(audio), sample_rate, step.operation, p)
+        except MasteringError as exc:
+            raise DspProcessingError(exc.code, str(exc)) from exc
+    if step.operation in ADDON_DSP_OPERATIONS:
+        from app.models.addons import run_addon_dsp_step
+
+        try:
+            return run_addon_dsp_step(_ensure_valid_stereo(audio), sample_rate, step)
+        except RuntimeError as exc:
+            raise DspProcessingError(str(getattr(exc, "code", "ADDON_FAILED")), str(exc)) from exc
     raise ContractValidationError("INVALID_VALUE", f"Unsupported DSP operation: {step.operation!r}")
 
 
@@ -266,6 +280,7 @@ def run_dsp_pipeline(
         raise DspProcessingError("DSP_NO_STEPS", "At least one DspStepSpec is required")
 
     audio, sr = decode_audio_file(resolved_in)
+    input_lufs, _, _ = measure_loudness_bs1770(audio, sr)
     for step in steps:
         audio = apply_dsp_step(audio, sr, step)
 
@@ -289,4 +304,85 @@ def run_dsp_pipeline(
         true_peak_dbtp=round(tp_dbtp, 2),
         integrated_lufs=round(lufs, 2),
         steps_applied=len(steps),
+        input_integrated_lufs=round(input_lufs, 2),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class StemMasterResult:
+    master: DspExecutionResult
+    processed_stems: dict[str, Path]
+
+
+def _write_atomic(audio: NDArray[np.float32], sr: int, path: Path, export_format: AudioExportFormat) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.dsp_tmp{path.suffix}")
+    try:
+        encode_audio_file(audio, sr, tmp, export_format)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def run_stem_master_pipeline(
+    stems: Mapping[str, Path],
+    stem_steps: Mapping[str, Sequence[DspStepSpec]],
+    bus_steps: Sequence[DspStepSpec],
+    output_path: Path,
+    *,
+    export_format: AudioExportFormat = AudioExportFormat.WAV_24,
+    processed_dir: Path | None = None,
+    original_path: Path | None = None,
+) -> StemMasterResult:
+    """Processes every stem with its own chain, sums them and runs the master-bus chain on the sum."""
+    if not stems:
+        raise DspProcessingError("DSP_NO_STEPS", "Stem mastering needs at least one stem")
+    from app.audio_engine.mixer import resample_stereo
+
+    mix: NDArray[np.float64] | None = None
+    sr_out = 0
+    processed: dict[str, Path] = {}
+    for name, path in stems.items():
+        audio, sr = decode_audio_file(path.resolve())
+        if sr_out == 0:
+            sr_out = sr
+        elif sr != sr_out:
+            audio = resample_stereo(audio, sr, sr_out)
+        for step in stem_steps.get(name, ()):
+            audio = apply_dsp_step(audio, sr_out, step)
+        if processed_dir is not None:
+            dst = processed_dir / f"{output_path.stem}__{name}.wav"
+            _write_atomic(audio, sr_out, dst, AudioExportFormat.WAV_32_FLOAT)
+            processed[name] = dst
+        if mix is None:
+            mix = np.asarray(audio, dtype=np.float64)
+        else:
+            n = max(mix.shape[0], audio.shape[0])
+            grown = np.zeros((n, 2), dtype=np.float64)
+            grown[: mix.shape[0]] += mix
+            grown[: audio.shape[0]] += audio
+            mix = grown
+    assert mix is not None
+    bus = np.ascontiguousarray(mix, dtype=np.float32)
+    for step in bus_steps:
+        bus = apply_dsp_step(bus, sr_out, step)
+
+    peak_lin = float(np.max(np.abs(bus)))
+    peak_dbfs = -120.0 if peak_lin <= 0.0 else max(-120.0, 20.0 * math.log10(peak_lin))
+    _write_atomic(bus, sr_out, output_path, export_format)
+    lufs, _, _ = measure_loudness_bs1770(bus, sr_out)
+    input_lufs = -120.0
+    if original_path is not None and original_path.is_file():
+        orig_audio, orig_sr = decode_audio_file(original_path.resolve())
+        input_lufs, _, _ = measure_loudness_bs1770(orig_audio, orig_sr)
+    master = DspExecutionResult(
+        output_path=output_path,
+        sample_rate=int(sr_out),
+        duration_sec=round(float(bus.shape[0]) / float(sr_out), 3),
+        peak_dbfs=round(peak_dbfs, 2),
+        true_peak_dbtp=round(measure_true_peak_dbtp(bus, sr_out), 2),
+        integrated_lufs=round(lufs, 2),
+        steps_applied=len(bus_steps) + sum(len(v) for v in stem_steps.values()),
+        input_integrated_lufs=round(input_lufs, 2),
+    )
+    return StemMasterResult(master=master, processed_stems=processed)

@@ -109,6 +109,13 @@ export function jobMenuItems(j, s) {
     items.push({ label: `🎧 ${t("queue.action_listen", "Open in A/B Mixer")}`, onClick: () => listenJob(j) });
     items.push({ label: `🔬 ${t("queue.action_analyze", "Analyze in AI Audio Lab")}`, onClick: async () => { if (await act("lab_analyze_job", j.id)) window.__bsrNav?.("lab"); } });
     items.push({ label: `↗ ${t("queue.action_open_output", "Open Output Folder")}`, onClick: () => act("open_job_output", j.id) });
+    if ((j.files || 0) >= 2) {
+      items.push({
+        label: `◎ ${t("web.action_stem_master", "Stem Master (stem-by-stem)")}`,
+        disabled: Boolean(s?.lab?.master_running),
+        onClick: async () => { if (await act("lab_stem_master_job", j.id, "streaming")) window.__bsrNav?.("lab"); },
+      });
+    }
   }
   if (items.length) items.push("-");
   items.push({ label: t("queue.action_open_file", "Open File"), onClick: () => act("open_job_input", j.id) });

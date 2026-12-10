@@ -529,6 +529,73 @@ class WebTranslations:
     confirm_delete_title: str
     err_name_required: str
     btn_more: str
+    action_stem_master: str
+    addon_error: str
+    addon_gpl_note: str
+    addon_install_body: str
+    addon_install_title: str
+    addon_installed: str
+    addon_installing: str
+    addon_needs_ffmpeg: str
+    addon_not_installed: str
+    addon_ready: str
+    addon_uninstall_body: str
+    addons_hint: str
+    addons_missing: str
+    addons_no_uv: str
+    addons_sub: str
+    addons_title: str
+    allow_ai_restore: str
+    band_air: str
+    band_high_mid: str
+    band_low: str
+    band_low_mid: str
+    band_presence: str
+    band_sub: str
+    btn_apply: str
+    btn_auto_suggest: str
+    btn_install: str
+    btn_listen_mixer: str
+    btn_master_mix: str
+    btn_reference: str
+    btn_uninstall: str
+    crest_label: str
+    delivery_profile: str
+    dsp_addon_needed: str
+    dsp_defaults: str
+    dsp_edit_title: str
+    dsp_group_addons: str
+    dsp_group_cleanup: str
+    dsp_group_master: str
+    dsp_off: str
+    dsp_operation: str
+    dsp_reset: str
+    master_mix_hint: str
+    open_addons: str
+    panel_mastering: str
+    panel_mastering_sub: str
+    rolloff_label: str
+    spectrum_label: str
+    stem_mastering: str
+    stereo_label: str
+    suggest_needs_analysis: str
+    suggest_title: str
+    suggest_unavailable: str
+    suggested_chain: str
+    warn_lossy: str
+    warn_lossy_headroom: str
+    warn_over_compressed: str
+    warn_phase: str
+    warn_rumble: str
+    reason_delimit: str
+    reason_lossy: str
+    reason_silence: str
+    reason_rumble: str
+    reason_tone: str
+    reason_dynamic: str
+    reason_phase: str
+    reason_mono_bass: str
+    reason_target: str
 
 
 @final
@@ -614,8 +681,8 @@ Core Machine Learning & Audio Libraries:
 • Torchaudio, SoundFile, Librosa, NumPy
 
 License:
-• GNU General Public License v3.0 (GPL-3.0)
-• Free and open-source software under the terms of GPL-3.0.
+• GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+• Free and open-source software. If you run a modified version as a network service, you must offer its source code to its users.
 """
 
 _EN_SETTINGS_GUIDE = """VRAM & Hardware:
@@ -1138,6 +1205,73 @@ _EN_TRANSLATIONS = AppTranslations(
         confirm_delete_title='Confirm Deletion',
         err_name_required='Enter a model name.',
         btn_more='More actions',
+        action_stem_master='Stem Master (stem-by-stem)',
+        addon_error='Error',
+        addon_gpl_note='GPL-3.0: installed separately and run out-of-process; it is not bundled with the app.',
+        addon_install_body='Download and install {name} (~{size} MB, license {license}) into an isolated environment? Packages: {packages}',
+        addon_install_title='Install add-on',
+        addon_installed='Add-on installed: {id}',
+        addon_installing='Installing…',
+        addon_needs_ffmpeg='Needs FFmpeg in PATH',
+        addon_not_installed='Not installed',
+        addon_ready='Ready',
+        addon_uninstall_body='Remove {name} and its environment ({path})?',
+        addons_hint='Add-ons unlock extra LAB steps: Matchering, VST3 plugins and AudioSR. Each lives in its own environment and can be removed at any time.',
+        addons_missing='Install add-on(s) first: {list}',
+        addons_no_uv='uv not found: falls back to python -m venv + pip (slower).',
+        addons_sub='optional mastering engines',
+        addons_title='Add-ons',
+        allow_ai_restore='AI restoration steps',
+        band_air='Air',
+        band_high_mid='Hi-Mid',
+        band_low='Low',
+        band_low_mid='Lo-Mid',
+        band_presence='Pres',
+        band_sub='Sub',
+        btn_apply='Apply',
+        btn_auto_suggest='Auto-Suggest',
+        btn_install='Install',
+        btn_listen_mixer='Listen in Mixer',
+        btn_master_mix='Master This Mix →',
+        btn_reference='Match Reference…',
+        btn_uninstall='Uninstall',
+        crest_label='Crest / PLR',
+        delivery_profile='Delivery',
+        dsp_addon_needed='Needs the “{addon}” add-on (Models › Add-ons).',
+        dsp_defaults='defaults',
+        dsp_edit_title='Edit DSP Step',
+        dsp_group_addons='Add-ons',
+        dsp_group_cleanup='Clean-up',
+        dsp_group_master='Mastering',
+        dsp_off='off',
+        dsp_operation='Operation',
+        dsp_reset='Reset',
+        master_mix_hint='Render this balance to 32-bit float and open it in LAB with a suggested master chain',
+        open_addons='Open Add-ons',
+        panel_mastering='Mastering',
+        panel_mastering_sub='auto-suggest & reference',
+        rolloff_label='HF roll-off',
+        spectrum_label='Spectrum balance',
+        stem_mastering='Stem mastering…',
+        stereo_label='Correlation / Width',
+        suggest_needs_analysis='Analyze a track first',
+        suggest_title='Why these steps',
+        suggest_unavailable='Skipped (model not in catalog): {steps}',
+        suggested_chain='Suggested chain (not saved)',
+        warn_lossy='Lossy high-cut',
+        warn_lossy_headroom='MP3 export: keep the ceiling at -1 dBTP or lower to avoid clipping after encoding.',
+        warn_over_compressed='Over-compressed',
+        warn_phase='Phase problem',
+        warn_rumble='Sub rumble',
+        reason_delimit='Clipped or crushed: de-limit first',
+        reason_lossy='Lossy high-cut: restore with Apollo',
+        reason_silence='Silence at the edges',
+        reason_rumble='DC offset or sub rumble',
+        reason_tone='Tonal balance correction',
+        reason_dynamic='Very dynamic: gentle glue',
+        reason_phase='Out-of-phase stereo: narrow',
+        reason_mono_bass='Mono low end',
+        reason_target='Hit the delivery loudness',
     ),
 )
 
@@ -1207,8 +1341,8 @@ _UK_ABOUT = """BS-RoFormer Infer Studio
 • Torchaudio, SoundFile, Librosa, NumPy
 
 Ліцензія:
-• GNU General Public License v3.0 (GPL-3.0)
-• Вільне програмне забезпечення з відкритим вихідним кодом згідно з умовами ліцензії GPL-3.0.
+• GNU Affero General Public License v3.0 або новіша (AGPL-3.0-or-later)
+• Вільне програмне забезпечення з відкритим вихідним кодом. Якщо ви запускаєте змінену версію як мережевий сервіс, ви зобов'язані надати її вихідний код користувачам цього сервісу.
 """
 
 _UK_SETTINGS_GUIDE = """Відеопам'ять (VRAM) та обладнання:
@@ -1731,6 +1865,73 @@ _UK_TRANSLATIONS = AppTranslations(
         confirm_delete_title='Підтвердження видалення',
         err_name_required='Вкажіть назву моделі.',
         btn_more='Інші дії',
+        action_stem_master='Стем-мастеринг (по стемах)',
+        addon_error='Помилка',
+        addon_gpl_note='GPL-3.0: встановлюється окремо й працює в окремому процесі; не входить до складу застосунку.',
+        addon_install_body='Завантажити та встановити {name} (~{size} МБ, ліцензія {license}) в ізольоване середовище? Пакети: {packages}',
+        addon_install_title='Встановлення доповнення',
+        addon_installed='Доповнення встановлено: {id}',
+        addon_installing='Встановлення…',
+        addon_needs_ffmpeg='Потрібен FFmpeg у PATH',
+        addon_not_installed='Не встановлено',
+        addon_ready='Готово',
+        addon_uninstall_body='Видалити {name} разом із середовищем ({path})?',
+        addons_hint='Доповнення відкривають додаткові кроки LAB: Matchering, VST3-плагіни та AudioSR. Кожне живе у власному середовищі й видаляється будь-коли.',
+        addons_missing='Спершу встановіть доповнення: {list}',
+        addons_no_uv='uv не знайдено: використовується python -m venv + pip (повільніше).',
+        addons_sub='додаткові рушії мастерингу',
+        addons_title='Доповнення',
+        allow_ai_restore='Кроки ШІ-відновлення',
+        band_air='Повітря',
+        band_high_mid='Вис. сер.',
+        band_low='Низ',
+        band_low_mid='Низ. сер.',
+        band_presence='Присут.',
+        band_sub='Саб',
+        btn_apply='Застосувати',
+        btn_auto_suggest='Автопідбір',
+        btn_install='Встановити',
+        btn_listen_mixer='Слухати в мікшері',
+        btn_master_mix='Мастеринг цього міксу →',
+        btn_reference='Під референс…',
+        btn_uninstall='Видалити',
+        crest_label='Крест / PLR',
+        delivery_profile='Призначення',
+        dsp_addon_needed='Потрібне доповнення «{addon}» (Моделі › Доповнення).',
+        dsp_defaults='типові',
+        dsp_edit_title='Редагувати DSP-крок',
+        dsp_group_addons='Доповнення',
+        dsp_group_cleanup='Очищення',
+        dsp_group_master='Мастеринг',
+        dsp_off='вимк.',
+        dsp_operation='Операція',
+        dsp_reset='Скинути',
+        master_mix_hint='Зрендерити цей баланс у 32-bit float і відкрити в LAB із запропонованим ланцюгом мастерингу',
+        open_addons='Відкрити доповнення',
+        panel_mastering='Мастеринг',
+        panel_mastering_sub='автопідбір і референс',
+        rolloff_label='Спад ВЧ',
+        spectrum_label='Спектральний баланс',
+        stem_mastering='Стем-мастеринг…',
+        stereo_label='Кореляція / ширина',
+        suggest_needs_analysis='Спершу проаналізуйте трек',
+        suggest_title='Чому ці кроки',
+        suggest_unavailable='Пропущено (моделі немає в каталозі): {steps}',
+        suggested_chain='Запропонований ланцюг (не збережено)',
+        warn_lossy='Зріз ВЧ стиснення',
+        warn_lossy_headroom='Експорт у MP3: тримайте стелю на -1 dBTP або нижче, щоб уникнути кліпінгу після кодування.',
+        warn_over_compressed='Перетиснуто',
+        warn_phase='Проблема з фазою',
+        warn_rumble='Гул у сабі',
+        reason_delimit='Кліпінг або пересжаття: спершу де-лімітинг',
+        reason_lossy='Зріз ВЧ від стиснення: відновлення Apollo',
+        reason_silence='Тиша на краях',
+        reason_rumble='DC-зсув або гул у сабі',
+        reason_tone='Корекція тонального балансу',
+        reason_dynamic="Дуже динамічно: м'яке склеювання",
+        reason_phase='Протифазне стерео: звузити',
+        reason_mono_bass='Моно на низах',
+        reason_target='Цільова гучність для платформи',
     ),
 )
 

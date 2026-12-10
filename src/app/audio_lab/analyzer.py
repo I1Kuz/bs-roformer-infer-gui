@@ -20,6 +20,7 @@ from numpy.typing import NDArray
 from app.audio_engine.mixer import decode_audio_file, resample_stereo
 from app.audio_lab.contracts import (
     ANALYSIS_VERSION,
+    SPECTRUM_BANDS,
     AnalysisCache,
     AudioAnalysisReport,
     compute_fast_sha256,
@@ -281,6 +282,66 @@ def _detect_silence(
     return round(leading, 3), round(trailing, 3), tuple(spans)
 
 
+def measure_stereo_image(audio: NDArray[np.float32]) -> tuple[float, float]:
+    """Returns (L/R correlation in [-1, 1], side/mid RMS ratio). Silent or mono-identical audio -> (1.0, 0.0)."""
+    x = np.asarray(audio, dtype=np.float64)
+    left = x[:, 0]
+    right = x[:, 1]
+    ll = float(np.dot(left, left))
+    rr = float(np.dot(right, right))
+    if ll <= 1e-12 or rr <= 1e-12:
+        corr = 1.0 if ll <= 1e-12 and rr <= 1e-12 else 0.0
+    else:
+        corr = float(np.dot(left, right)) / math.sqrt(ll * rr)
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+    mm = float(np.dot(mid, mid))
+    ss = float(np.dot(side, side))
+    width = 0.0 if mm <= 1e-12 and ss <= 1e-12 else (math.sqrt(ss / mm) if mm > 1e-12 else 10.0)
+    return max(-1.0, min(1.0, corr)), min(10.0, width)
+
+
+def average_spectrum(audio: NDArray[np.float32], sample_rate: int, *, nperseg: int = 8192) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Welch power spectrum of the mid channel (bounded to ~4 minutes taken from the middle)."""
+    mono = np.mean(np.asarray(audio, dtype=np.float64), axis=1)
+    max_len = sample_rate * 240
+    if mono.shape[0] > max_len:
+        start = (mono.shape[0] - max_len) // 2
+        mono = mono[start : start + max_len]
+    seg = int(min(nperseg, max(256, mono.shape[0])))
+    welch_fn = cast(object, scipy.signal.welch)
+    freqs, psd = cast(
+        tuple[NDArray[np.float64], NDArray[np.float64]],
+        welch_fn(mono, fs=float(sample_rate), nperseg=seg, window="hann", scaling="spectrum"),  # type: ignore[operator]
+    )
+    return np.asarray(freqs, dtype=np.float64), np.asarray(psd, dtype=np.float64)
+
+
+def measure_spectrum(audio: NDArray[np.float32], sample_rate: int) -> tuple[tuple[float, ...], float]:
+    """Returns (six band levels in dB relative to total power, high-frequency roll-off in Hz)."""
+    if audio.shape[0] < 256 or float(np.max(np.abs(audio))) < 1e-6:
+        return tuple(-120.0 for _ in SPECTRUM_BANDS), 0.0
+    freqs, psd = average_spectrum(audio, sample_rate)
+    total = float(np.sum(psd[freqs >= 20.0])) + 1e-20
+    bands: list[float] = []
+    for _name, lo, hi in SPECTRUM_BANDS:
+        mask = (freqs >= lo) & (freqs < min(hi, 0.5 * sample_rate))
+        power = float(np.sum(psd[mask])) if np.any(mask) else 0.0
+        bands.append(round(max(-120.0, 10.0 * math.log10(power / total + 1e-20)), 2))
+
+    # Roll-off: highest frequency whose smoothed level stays within 50 dB of the 1-4 kHz reference.
+    # Lossy encoders (MP3/AAC) leave a brick-wall cut at ~16 kHz that this detects.
+    psd_db = 10.0 * np.log10(psd + 1e-20)
+    smooth = np.convolve(np.pad(psd_db, 4, mode="edge"), np.ones((9,), dtype=np.float64) / 9.0, mode="valid")
+    ref_mask = (freqs >= 1000.0) & (freqs <= 4000.0)
+    if not np.any(ref_mask):
+        return tuple(bands), 0.0
+    ref_level = float(np.mean(smooth[ref_mask]))
+    above = np.flatnonzero((smooth > ref_level - 50.0) & (freqs >= 1000.0))
+    rolloff = float(freqs[int(above[-1])]) if above.size else 0.0
+    return tuple(bands), round(min(rolloff, 0.5 * sample_rate), 1)
+
+
 def _probe_channel_count(path: Path, fallback: int) -> int:
     try:
         return max(1, int(sf.info(str(path)).channels))
@@ -318,6 +379,12 @@ def analyze_audio_file(
     true_peak_dbtp = measure_true_peak_dbtp(audio, sr)
     bpm, bpm_conf, musical_key, camelot_key, key_conf = _estimate_bpm_and_key(audio, sr)
     leading_silence, trailing_silence, silence_spans = _detect_silence(audio, sr)
+    correlation, width_ratio = measure_stereo_image(audio)
+    band_levels, rolloff_hz = measure_spectrum(audio, sr)
+    rms_db = _lin_to_db(rms_lin)
+    peak_db = _lin_to_db(sample_peak_lin)
+    crest_db = max(0.0, peak_db - rms_db) if sample_peak_lin > 0.0 else 0.0
+    plr = max(0.0, true_peak_dbtp - integrated_lufs) if integrated_lufs > -70.0 else 0.0
 
     report = AudioAnalysisReport(
         analysis_version=ANALYSIS_VERSION,
@@ -342,6 +409,12 @@ def analyze_audio_file(
         leading_silence_sec=leading_silence,
         trailing_silence_sec=trailing_silence,
         silence_spans=silence_spans,
+        crest_factor_db=round(crest_db, 2),
+        plr_lu=round(plr, 2),
+        stereo_correlation=round(correlation, 3),
+        stereo_width_ratio=round(width_ratio, 3),
+        band_levels_db=band_levels,
+        high_freq_rolloff_hz=rolloff_hz,
     )
     if cache is not None:
         cache.put(report)
