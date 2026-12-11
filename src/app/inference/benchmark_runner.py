@@ -37,7 +37,7 @@ from app.models.contracts import BenchmarkRecord, ModelSpec
 
 logger = get_logger(__name__)
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "1.0.0"
 
 
 class BenchmarkQueue(Protocol):
