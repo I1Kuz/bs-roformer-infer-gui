@@ -386,6 +386,7 @@ def test_phase4_model_manager_provider_isolation_and_installed_status(
     assert meta_after is not None and meta_after.installed is True
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
 def test_phase4_demucs_adapter_cpu_cuda_ft_diagonal_seed_and_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +614,7 @@ def test_phase4_artifact_store_http_partial_and_corruption_recovery(tmp_path: Pa
         server.server_close()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
 def test_phase4_end_to_end_queue_worker_demucs_vertical_slice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

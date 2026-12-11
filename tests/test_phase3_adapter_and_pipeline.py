@@ -1125,6 +1125,28 @@ def test_phase3_precision_enforcement_and_rejection(
     assert exc_bf16.value.code == "UNSUPPORTED_PRECISION"
     assert adapter.state == AdapterState.UNLOADED
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
+def test_phase3_real_cuda_precision_enforcement_fp32_fp16(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pymss validates the CUDA device ID against the real device count, so this part needs a GPU."""
+    assets_dir = tmp_path / "assets_prec_cuda"
+    assets_dir.mkdir()
+    ckpt_path, cfg_path, _ = _build_roformer_test_assets(assets_dir)
+    ckpt_bytes = ckpt_path.read_bytes()
+    cfg_bytes = cfg_path.read_bytes()
+    spec = _make_roformer_spec(
+        spec_id="bs_roformer.prec_test",
+        artifacts=(
+            ArtifactSpec(role="weights", filename=ckpt_path.name, size_bytes=len(ckpt_bytes), sha256=_sha256_bytes(ckpt_bytes), provider="direct_url"),
+            ArtifactSpec(role="config", filename=cfg_path.name, size_bytes=len(cfg_bytes), sha256=_sha256_bytes(cfg_bytes), provider="direct_url"),
+        ),
+    )
+    resolved = ResolvedArtifacts(files_by_role={"weights": (ckpt_path,), "config": (cfg_path,)}, primary_weights=ckpt_path, config_file=cfg_path)
+    opts = RoFormerOptions(chunk_preset="big", roformer_overlap=2)
+
     orig_module_to = torch.nn.Module.to
     monkeypatch.setattr(
         torch.nn.Module,
