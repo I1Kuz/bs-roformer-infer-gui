@@ -1,6 +1,6 @@
 # Ревью 2 (план v2) — внешняя ИИ, 2026-12-10
 
-Получено по промпту [daw_plan_strict_review_v2.md](../../prompts/daw_plan_strict_review_v2.md). Сохранено без изменений, кроме перевода абсолютных путей в относительные. Перепроверено по исходникам: CLAP `latency.get` — `[main-thread & (being-activated | active)]`; `note_id = -1` — «unspecified or wildcard»; legacy-экспорт `render_custom_mix_to_file` принудительно `mix` без level match (`mixer.py:418`). Правки внесены в план v3.
+Получено по промпту [daw_plan_strict_review_v2.md](prompts/daw_plan_strict_review_v2.md). Сохранено без изменений, кроме перевода абсолютных путей в относительные. Перепроверено по исходникам: CLAP `latency.get` — `[main-thread & (being-activated | active)]`; `note_id = -1` — «unspecified or wildcard»; legacy-экспорт `render_custom_mix_to_file` принудительно `mix` без level match (`mixer.py:418`). Правки внесены в план v3.
 
 ---
 

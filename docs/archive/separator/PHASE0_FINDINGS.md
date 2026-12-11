@@ -85,7 +85,7 @@
   - `32000 -> 44100 -> 32000` (`96017 -> 132323 -> 96017`): `diff_len = 0`.
 - **Запуск вне репозитория и `installer/setup.iss`**:
   - В системе отсутствует установленный `{app}/runtime/python.exe` или `%LOCALAPPDATA%\BSRoFormer Studio\runtime\python.exe` (приложение в dev-режиме использует `.venv`).
-  - В [installer/setup.iss](../../installer/setup.iss#L9) `RuntimeZipURL` ссылается на `runtime-cu121.zip` от `v0.1.0`, тогда как [pyproject.toml](../../pyproject.toml#L34) использует `cu124` (`torch 2.6.0+cu124`). Перед релизом с `Demucs` необходимо обновить архив portable runtime до `cu124` с `demucs-infer==4.4.0` и `soxr==1.2.0` и провести проверку собранного установщика.
+  - В [installer/setup.iss](../../../installer/setup.iss#L9) `RuntimeZipURL` ссылается на `runtime-cu121.zip` от `v0.1.0`, тогда как [pyproject.toml](../../../pyproject.toml#L34) использует `cu124` (`torch 2.6.0+cu124`). Перед релизом с `Demucs` необходимо обновить архив portable runtime до `cu124` с `demucs-infer==4.4.0` и `soxr==1.2.0` и провести проверку собранного установщика.
 
 ---
 

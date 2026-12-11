@@ -184,3 +184,6 @@ Desktop.ini
 
 # Third-party manuals and API docs (copyrighted, large): local reference only, see docs/README.md
 docs/vendor/
+
+# Local test audio (not distributable)
+audio/

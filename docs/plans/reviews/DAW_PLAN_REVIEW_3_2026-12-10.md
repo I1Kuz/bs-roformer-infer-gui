@@ -1,6 +1,6 @@
 # Ревью 3 (план v3.1) — внешняя ИИ, 2026-12-10
 
-Получено по промпту [daw_plan_strict_review_v3.md](../../prompts/daw_plan_strict_review_v3.md). Сохранено без изменений, кроме перевода абсолютных путей в относительные. Внешние утверждения выборочно перепроверены: `renderSizeHint` / `renderQuantumSize` в Web Audio (Chrome 153, MDN) и неофициальный порт `Dreamtonics/juce_emscripten` существуют. Правки внесены в план v4.
+Получено по промпту [daw_plan_strict_review_v3.md](prompts/daw_plan_strict_review_v3.md). Сохранено без изменений, кроме перевода абсолютных путей в относительные. Внешние утверждения выборочно перепроверены: `renderSizeHint` / `renderQuantumSize` в Web Audio (Chrome 153, MDN) и неофициальный порт `Dreamtonics/juce_emscripten` существуют. Правки внесены в план v4.
 
 ---
 

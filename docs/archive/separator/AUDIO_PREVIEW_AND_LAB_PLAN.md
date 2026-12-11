@@ -8,12 +8,12 @@
 
 Перед реализацией `P1` и `L1` фиксируются архитектурные правила, чтобы не сломать сборку `.exe`, кэш результатов и детерминизм:
 
-1. **Граница Thin GUI ↔ External Runtime ([build_windows.bat](../../build_windows.bat#L37-L49), [paths.py](../../src/app/core/paths.py#L74-L130)):**
+1. **Граница Thin GUI ↔ External Runtime ([build_windows.bat](../../../build_windows.bat#L37-L49), [paths.py](../../../src/app/core/paths.py#L74-L130)):**
    - В собранный PyInstaller `.exe` сознательно **не входят** `numpy`, `scipy`, `soundfile`, `soxr`, `torch`, `pymss`, `demucs_infer`, `yaml`, `requests` (и для микшера туда же пойдёт `--exclude-module sounddevice`).
    - GUI-процесс отвечает только за Tkinter UI, передачу команд/путей и отображение облегчённых структур (прогресс, скаляры анализа, массив пиков waveform из 400–800 float'ов для `Canvas`).
    - Декодирование аудио, ресемплинг (`soxr`), DSP-анализ (`LUFS` / `BPM` / `Key` / `Silence`), реалтайм-воспроизведение и постобработка выполняются строго во внешнем `get_python_exe()` (`runtime\python.exe` в установленном бандле, `.venv\Scripts\python.exe` в разработке) с проверкой `is_usable_external_python()`.
 
-2. **Изоляция `JobRequestSnapshot` и `PublishManifest` ([contracts.py](../../src/app/inference/contracts.py#L837-L960)):**
+2. **Изоляция `JobRequestSnapshot` и `PublishManifest` ([contracts.py](../../../src/app/inference/contracts.py#L837-L960)):**
    - Параметры прослушивания (громкость, Solo/Mute, A/B-режим, пропуск тишины в плеере) и результаты трек-анализа **не затрагивают** `ModelSpec.spec_digest()`, `request_digest` и `result_compat_digest`.
    - Сохранение кастомного микса из Stem Mixer или запуск цепочки/DSP пишет артефакты в отдельный каталог результата с собственным манифестом; исходный опубликованный результат `JobResult` не перезаписывается.
 
@@ -22,7 +22,7 @@
    - Новые поля настроек `SettingsManager` (`preview_master_volume`, `preview_level_match`, `lab_user_chains`, `lab_batch_by_stage`) проходят явную валидацию типов и диапазонов при загрузке `settings.json`.
 
 4. **Локализация (`en` и `uk`):**
-   - Все новые строки UI добавляются синхронно в `En` и `Uk` ([i18n.py](../../src/app/core/i18n.py)) и проходят `tests/test_i18n.py`.
+   - Все новые строки UI добавляются синхронно в `En` и `Uk` ([i18n.py](../../../src/app/core/i18n.py)) и проходят `tests/test_i18n.py`.
 
 ---
 
@@ -34,7 +34,7 @@
 
 #### 1. Выбор аудио-бэкенда и зависимость
 - Добавить `sounddevice>=0.5.0` (PortAudio WASAPI/DirectSound/MME) в `pyproject.toml` + обновить `uv.lock`.
-- Добавить `--exclude-module sounddevice` в [build_windows.bat](../../build_windows.bat).
+- Добавить `--exclude-module sounddevice` в [build_windows.bat](../../../build_windows.bat).
 - Реализовать абстракцию вывода `AudioOutputSink` с двумя реализациями:
   - `SoundDeviceSink` (основная, `float32` stereo callback stream, `blocksize=1024`, выбор устройства вывода или системное по умолчанию);
   - `WinmmWaveOutSink` (резервная через `ctypes.windll.winmm` в `PCM 16-bit`, если PortAudio-устройство недоступно или драйвер выдаёт ошибку открытия).
@@ -50,7 +50,7 @@
   - При `SampleRateMode.NATIVE` (например, исходник `48000 Hz`, стемы `44100 Hz`) все дорожки сессии приводятся к единому `playback_sr` (частоте экспорта или поддерживаемой частоте устройства, предпочтительно `44100`/`48000`) через `soxr.resample(..., quality="HQ")` один раз при загрузке сессии и выравниваются до единого `total_frames` паддингом нулями в конце.
   - Переключение `Original ↔ Stems` не меняет ни темп, ни высоту тона, ни текущую позицию воспроизведения `cursor_frame`.
 - **Компенсация громкости `attenuation_factor` (Level-matched A/B):**
-  - [audio_pipeline.py:439-445](../../src/app/inference/audio_pipeline.py#L439-L445) при `ClippingPolicy.LINEAR_ATTENUATE` масштабирует все выходы на `attenuation_factor < 1.0`.
+  - [audio_pipeline.py:439-445](../../../src/app/inference/audio_pipeline.py#L439-L445) при `ClippingPolicy.LINEAR_ATTENUATE` масштабирует все выходы на `attenuation_factor < 1.0`.
   - По умолчанию при `level_match=True` дорожка `original` воспроизводится с коэффициентом `attenuation_factor` из `manifest.json`, чтобы при сравнении A/B оригинал не казался искусственно громче ослабленных стемов. Переключатель «Equal Loudness / Level Match» доступен прямо в панели.
 - **Логика `Solo / Mute`, `Gain` и `A/B`:**
   - Диапазон громкости каждого стема: `0.0 .. 1.5` (`0% .. 150%`, ~до `+3.5 dB`), master: `0.0 .. 1.0`.
@@ -76,8 +76,8 @@
 
 ### Этап P1 — Встроенный Preview / A/B & Stem Mixer UI и интеграция с очередью
 
-1. **Интеграция с [queue_panel.py](../../src/app/gui/widgets/queue_panel.py) и [main_window.py](../../src/app/gui/main_window.py):**
-   - В контекстном меню завершённой задачи ([queue_panel.py:186-188](../../src/app/gui/widgets/queue_panel.py#L186-L188)) добавить пункты **«Прослушать / Stem Mixer» (`Listen / Stem Mixer`)** и **«Анализ трека (Audio Lab)»**.
+1. **Интеграция с [queue_panel.py](../../../src/app/gui/widgets/queue_panel.py) и [main_window.py](../../../src/app/gui/main_window.py):**
+   - В контекстном меню завершённой задачи ([queue_panel.py:186-188](../../../src/app/gui/widgets/queue_panel.py#L186-L188)) добавить пункты **«Прослушать / Stem Mixer» (`Listen / Stem Mixer`)** и **«Анализ трека (Audio Lab)»**.
    - Двойной клик по завершённой строке очереди открывает её в панели микшера (если раньше не назначено иное действие).
    - Кнопка быстрого открытия последней завершённой задачи в нижней панели или автоматическая подгрузка первого готового результата очереди (опционально/если плеер не играет другой трек).
    - Поддержка открытия **любой готовой папки вывода с `manifest.json`** (`Open Result Folder in Mixer...`).
@@ -103,7 +103,7 @@
    - Офлайн-рендеринг выполняется во внешнем runtime через ту же математику микширования (с `LINEAR_ATTENUATE` при перегрузе и отчётом пиков), исходные файлы и `manifest.json` не трогаются.
 
 2. **A/B-сравнение моделей прямо из `BenchmarkDialog`:**
-   - В [benchmark_dialog.py](../../src/app/gui/dialogs/benchmark_dialog.py) добавить опцию **«Keep outputs for listening»** (по умолчанию выкл., чтобы не засорять диск).
+   - В [benchmark_dialog.py](../../../src/app/gui/dialogs/benchmark_dialog.py) добавить опцию **«Keep outputs for listening»** (по умолчанию выкл., чтобы не засорять диск).
    - Пока диалог открыт, пользователь может нажать **«Compare in A/B Player»** и быстро переключаться между `Original ↔ Модель 1 ↔ Модель 2` на одном и том же фрагменте и одних таймкодах (выгрузка временных папок — при закрытии диалога).
 
 ### Критерии приёмки аудиоплеера и микшера (`P0–P2`)
@@ -187,7 +187,7 @@
   - отмена цепочки останавливает текущий шаг и не запускает последующие.
 - **Пакетная оптимизация для папок (`batch_by_stage`):**
   - Вместо `Файл 1 (M1→M2→M3), Файл 2 (M1→M2→M3)` (6–9 перезагрузок VRAM) режим **`Stage-by-Stage`** прогоняет: все файлы через `M1` (одна загрузка модели) → все промежуточные результаты через `M2` → все через `M3`.
-  - В сочетании с `SessionKey` [queue_manager.py:433](../../src/app/inference/queue_manager.py#L433) это даёт кратное ускорение на больших папках.
+  - В сочетании с `SessionKey` [queue_manager.py:433](../../../src/app/inference/queue_manager.py#L433) это даёт кратное ускорение на больших папках.
 - **Публикация итога цепочки:**
   - Записывается `chain_manifest.json` (ссылки на исходник, список шагов с digests, итоговые файлы, и при `keep_intermediate=True` — ссылки на промежуточные шаги для сравнения `Original ↔ Step 1 ↔ Final` прямо в `StemMixerPanel`!).
 
@@ -229,4 +229,4 @@
 
 1. **Промежуточные файлы цепочек:** `Keep intermediate steps = Off` по умолчанию (`A/B` сравнивает `Original ↔ Final Output`; при включении в микшере доступны промежуточные шаги).
 2. **Пакетный режим цепочек:** для папок по умолчанию используется `Stage-by-Stage` (минимизация перезагрузок моделей в VRAM).
-3. **Аудиодрайвер плеера:** `sounddevice>=0.5.0` добавляется во внешний `runtime` (основной PortAudio/WASAPI), `WinMM` (`winmm.dll`) остаётся резервным бэкендом; в [build_windows.bat](../../build_windows.bat) добавляется `--exclude-module sounddevice`.
+3. **Аудиодрайвер плеера:** `sounddevice>=0.5.0` добавляется во внешний `runtime` (основной PortAudio/WASAPI), `WinMM` (`winmm.dll`) остаётся резервным бэкендом; в [build_windows.bat](../../../build_windows.bat) добавляется `--exclude-module sounddevice`.

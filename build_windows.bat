@@ -13,13 +13,14 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 where.exe uv >nul 2>nul
-if %ERRORLEVEL% equ 0 (
-    echo Syncing build dependencies via uv sync...
-    uv sync
-) else (
-    echo Installing build dependencies...
-    .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+if %ERRORLEVEL% neq 0 (
+    echo [ERROR] uv is required but could not be found.
+    echo Please install uv: https://docs.astral.sh/uv/
+    if /I not "%CI%"=="true" pause
+    exit /b 1
 )
+echo Syncing build dependencies via uv sync...
+uv sync
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Failed to install build dependencies.
     if /I not "%CI%"=="true" pause

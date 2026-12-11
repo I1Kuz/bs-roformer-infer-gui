@@ -7,13 +7,13 @@
 ## 1. Что уже есть в проекте и чего не хватает
 
 ### Уже доступно сейчас
-- **AI-модели реставрации и чистки в каталоге PyMSS ([pymss_catalog.py](../../src/app/models/catalog/pymss_catalog.py)):**
+- **AI-модели реставрации и чистки в каталоге PyMSS ([pymss_catalog.py](../../../src/app/models/catalog/pymss_catalog.py)):**
   - `dynamic.pymss_engine.bs_roformer.becruily_delimit` (`Restoration`, выходы: `de-limited`, `restored_audio_dynamics`) — снятие чрезмерного лимитирования и восстановление динамики пережатых треков перед повторным мастерингом;
   - `dynamic.pymss_engine.apollo.apollo_lq_mp3_restoration`, `apollo_model`, `apollo_model_v2`, `apollo_model_uni`, `model_apollo_vocals_ep_54` — восстановление спектра и артефактов MP3/сжатия;
   - модели `De-Reverb / Echo` (`dereverb_mel_band_roformer_anvuew_sdr_19.1729`, `dereverb_bs_roformer_anvuew_sdr_22.5050`) и `De-Bleed / Denoise` (`denoise_mel_band_roformer_aufr33_sdr_27.9959`).
-- **Анализ громкости и динамики ([analyzer.py](../../src/app/audio_lab/analyzer.py)):**
+- **Анализ громкости и динамики ([analyzer.py](../../../src/app/audio_lab/analyzer.py)):**
   - интегрированный LUFS (ITU-R BS.1770-4 с 48 kHz K-weighting и гейтами `-70 LUFS` / `-10 LU`), `short_term_max_lufs`, `lra_lu`, 4x oversampled `true_peak_dbtp`, `rms_dbfs`, `clipped_samples`, `dc_offset`, `BPM`, `Key/Camelot`, тишина.
-- **CPU DSP и цепочки ([dsp.py](../../src/app/audio_lab/dsp.py), [chains.py](../../src/app/inference/chains.py), [chain_runner.py](../../src/app/inference/chain_runner.py)):**
+- **CPU DSP и цепочки ([dsp.py](../../../src/app/audio_lab/dsp.py), [chains.py](../../../src/app/inference/chains.py), [chain_runner.py](../../../src/app/inference/chain_runner.py)):**
   - `trim_silence`, `loudness_normalize`, zero-phase `highpass`, `noise_gate`, `ChainSpec` / `ChainRunner` (`Stage-by-Stage`, `float32` промежуточные файлы) и A/B-микшер с `Level Match`.
 
 ### Пробелы для полноценного мастеринга
@@ -30,11 +30,11 @@
 
 ## 2. Архитектурные ограничения и решения
 
-1. **Thin GUI:** вся тяжёлая математика (`numpy`, `scipy`, `soxr`, `soundfile`, ML-веса) исполняется строго во внешнем `runtime` (`get_python_exe()`), без импорта в GUI-процессе (WebView2) и с `--exclude-module` в [build_windows.bat](../../build_windows.bat).
+1. **Thin GUI:** вся тяжёлая математика (`numpy`, `scipy`, `soxr`, `soundfile`, ML-веса) исполняется строго во внешнем `runtime` (`get_python_exe()`), без импорта в GUI-процессе (WebView2) и с `--exclude-module` в [build_windows.bat](../../../build_windows.bat).
 2. **Модульность и осознанный выбор пользователем (Opt-In Addons):**
    - **Базовый стек (BSD/MIT, встроено «из коробки»):** собственный **Master DSP & Reference Engine** строится поверх уже установленных `scipy` + `numpy` + `soxr` (**0 новых обязательных зависимостей**, без GPL в базовой поставке).
    - **Опциональные модули мастеринга (`Optional Addons`):** **Matchering 2.0** (`matchering`, GPL-3.0), **SonicMaster** (`AMAAI-Lab/SonicMaster`) и **AudioSR** (`audiosr`) **не вшиваются принудительно** в базовый инсталлятор. Пользователь сам выбирает в **Settings / Models / Lab**, какие модули установить или удалить, видя перед установкой размер, требования к CPU/GPU и лицензию (включая пометку GPL-3.0 для `Matchering 2.0`).
-   - Изоляция окружений (**важно для стабильности!**): тяжёлые внешние пакеты вроде `audiosr` или `sonic_master` часто требуют старых версий `numpy < 2` / специфичных `diffusers`, которые **сломали бы установленные `pymss` и `numpy==2.5.4`**, если ставить их в общий `runtime/`. Поэтому каждый конфликтующий аддон должен ставиться в **собственное изолированное под-окружение** `%LOCALAPPDATA%\BSRoFormer Studio\addons\<addon_id>` (через `uv venv` / `uv pip`), а не в базовый `runtime/`, с обязательным `--exclude-module` в [build_windows.bat](../../build_windows.bat) (`matchering`, `pedalboard`, `audiosr`, `diffusers`, `dasp_pytorch`).
+   - Изоляция окружений (**важно для стабильности!**): тяжёлые внешние пакеты вроде `audiosr` или `sonic_master` часто требуют старых версий `numpy < 2` / специфичных `diffusers`, которые **сломали бы установленные `pymss` и `numpy==2.5.4`**, если ставить их в общий `runtime/`. Поэтому каждый конфликтующий аддон должен ставиться в **собственное изолированное под-окружение** `%LOCALAPPDATA%\BSRoFormer Studio\addons\<addon_id>` (через `uv venv` / `uv pip`), а не в базовый `runtime/`, с обязательным `--exclude-module` в [build_windows.bat](../../../build_windows.bat) (`matchering`, `pedalboard`, `audiosr`, `diffusers`, `dasp_pytorch`).
    - Проверка `FFmpeg` в preflight (необходим для `matchering` при декодировании MP3/FLAC/M4A и для проверки lossy headroom).
 3. **Честное A/B-сравнение по громкости и правильное вычисление компенсации:**
    - В `StemMixerEngine` сейчас `level_match` делит микс только на `attenuation_factor` (`1 / x`). Для мастеринга `attenuation_factor` (или отдельный `lufs_match_db`) должен вычисляться как `10 ** ((LUFS_original - LUFS_mastered) / 20.0)`, чтобы переключение `Original ↔ Mastered` происходило на одинаковой громкости без обмана слуха.
@@ -42,7 +42,7 @@
    - Детектор True Peak 4x и фильтры/компрессоры в `mastering.py` работают блочно/стримингово без аллокации всего 4x-буфера в RAM;
    - При экспорте в `WAV 16-bit` (`PCM_16`) добавляется опциональный **TPDF (Triangular PDF) dither** в `audio_engine/mixer.py` и `audio_lab/dsp.py`.
 4. **Единая логика, тонкий UI:**
-   - Вся логика валидации, пресетов и запуска живёт в [contracts.py](../../src/app/audio_lab/contracts.py), [chains.py](../../src/app/inference/chains.py) и [lab.py](../../src/app/ui_core/lab.py); UI является тонким отображением.
+   - Вся логика валидации, пресетов и запуска живёт в [contracts.py](../../../src/app/audio_lab/contracts.py), [chains.py](../../../src/app/inference/chains.py) и [lab.py](../../../src/app/ui_core/lab.py); UI является тонким отображением.
 
 ---
 
@@ -54,7 +54,7 @@
    - `crest_factor_db` (`sample_peak_dbfs - rms_dbfs`) и `plr_lu` (`true_peak_dbtp - integrated_lufs`) — объективный индикатор пережатия;
    - `stereo_correlation` (`[-1.0 .. +1.0]`, контроль фазовых проблем) и `stereo_width_ratio` (`side_rms / mid_rms`);
    - 6-полосный спектральный профиль (в dB относительно общего RMS): `sub (<60 Hz)`, `low (60–200 Hz)`, `low_mid (200–800 Hz)`, `high_mid (800–4k Hz)`, `presence (4k–10k Hz)`, `air (>10k Hz)` + `high_freq_rolloff_hz` (определение обреза ВЧ как признак пережатого MP3).
-2. **Новые валидируемые `DspOp` в [contracts.py](../../src/app/audio_lab/contracts.py):**
+2. **Новые валидируемые `DspOp` в [contracts.py](../../../src/app/audio_lab/contracts.py):**
    - `master_eq`:
      - `low_shelf_db` (`-12..+12`, freq `80..200 Hz`),
      - `low_mid_db` (`-12..+12`, `250..600 Hz`, мутность/коробочность),
@@ -88,7 +88,7 @@
 
 ### Этап MS1 — DSP-процессор мастеринга (`src/app/audio_lab/mastering.py`)
 
-Создать чистый детерминированный модуль во внешнем runtime, подключаемый через `apply_dsp_step` в [dsp.py](../../src/app/audio_lab/dsp.py):
+Создать чистый детерминированный модуль во внешнем runtime, подключаемый через `apply_dsp_step` в [dsp.py](../../../src/app/audio_lab/dsp.py):
 
 1. **`apply_master_eq`:**
    - Каскад SOS бикуадных фильтров Audio EQ Cookbook (low-shelf, bell/peaking, high-shelf + плавный tilt) на `float64` с возвратом `float32`.
@@ -117,7 +117,7 @@
      - `leading_silence_sec > 0.35` / `trailing_silence_sec > 0.35` → включает `trim_silence`;
      - наличие DC-смещения или саб-гула (`sub - low > +4 dB`) → добавляет `highpass (30 Hz, remove_dc=True)`;
      - выставляет целевые значения EQ / Limiter (`-14 LUFS`, `-1.0 dBTP`).
-2. **Курируемые пресеты в [chains.json](../../src/app/models/catalog/chains.json):**
+2. **Курируемые пресеты в [chains.json](../../../src/app/models/catalog/chains.json):**
    - `master_streaming_14` — **Streaming Master (-14 LUFS)**: `highpass (28 Hz)` → `master_eq` → `compressor (glue)` → `stereo_imager (mono_bass=110 Hz)` → `true_peak_limiter (-14 LUFS, -1.0 dBTP)`.
    - `master_club_9` — **Club / High-Impact Master (-9 LUFS)**: `highpass (32 Hz)` → `compressor` → `stereo_imager` → `true_peak_limiter (-9.5 LUFS, -0.8 dBTP)`.
    - `delimit_and_remaster` — **De-Limit & Re-Master**: `dynamic.pymss_engine.bs_roformer.becruily_delimit` (`restored_audio_dynamics`) → `highpass` → `master_eq` → `true_peak_limiter (-14 LUFS, -1.0 dBTP)`.
@@ -130,11 +130,11 @@
 
 ### Этап MS3 — UI в WebView2 (`LAB` + `MIXER`)
 
-1. **Бэкенд ([lab.py](../../src/app/ui_core/lab.py), [bridge.py](../../src/app/webui/bridge.py)):**
+1. **Бэкенд ([lab.py](../../../src/app/ui_core/lab.py), [bridge.py](../../../src/app/webui/bridge.py)):**
    - Расширение модального редактора DSP-шагов и новой карточки **Mastering Preset / Reference**;
    - API-методы `WebApi`: `lab_suggest_mastering(path)`, `lab_pick_reference()`, расширение `lab_run_quick_dsp` / шага `reference_master`;
    - Расширение `mock.js` (мок-спектральный профиль в `sampleReport`, мок `reference_master` и 2 мастер-цепочки).
-2. **Фронтенд ([lab.js](../../src/app/webui/static/js/views/lab.js), [mixer.js](../../src/app/webui/static/js/views/mixer.js)):**
+2. **Фронтенд ([lab.js](../../../src/app/webui/static/js/views/lab.js), [mixer.js](../../../src/app/webui/static/js/views/mixer.js)):**
    - В **LAB**:
      - визуализация 6-band спектрального баланса, `Crest Factor` и `Stereo Correlation` в блоке `Analyzer`;
      - кнопка **«Auto-Suggest Mastering»** после анализа трека;

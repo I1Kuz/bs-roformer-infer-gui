@@ -4,8 +4,8 @@
 
 | Папка | Что там | В git |
 |---|---|---|
-| [plans/](plans/) | Планы и архитектура: [DAW_ARCHITECTURE_PLAN.md](plans/DAW_ARCHITECTURE_PLAN.md), [MASTERING_PLAN.md](plans/MASTERING_PLAN.md), [UI_REDESIGN_PLAN.md](plans/UI_REDESIGN_PLAN.md), [MODEL_HUB_AND_MODELS_PLAN.md](plans/MODEL_HUB_AND_MODELS_PLAN.md), [STEM_MODELS_PLAN.md](plans/STEM_MODELS_PLAN.md), [AUDIO_PREVIEW_AND_LAB_PLAN.md](plans/AUDIO_PREVIEW_AND_LAB_PLAN.md), [PLAN.md](plans/PLAN.md), [PHASE0_FINDINGS.md](plans/PHASE0_FINDINGS.md); ревью планов — [plans/reviews/](plans/reviews/) | да |
-| [prompts/](prompts/) | Промпты для других ИИ-агентов | да |
+| [plans/](plans/) | DAW: [DAW_ARCHITECTURE_PLAN.md](plans/DAW_ARCHITECTURE_PLAN.md), [DAW_REQUIREMENTS_AND_ARCHITECTURE.md](plans/DAW_REQUIREMENTS_AND_ARCHITECTURE.md); ревью планов и промпты к ним — [plans/reviews/](plans/reviews/) | да |
+| [archive/separator/](archive/separator/) | Завершённые планы сепаратора (до релиза 1.0.0): [PLAN.md](archive/separator/PLAN.md), [STEM_MODELS_PLAN.md](archive/separator/STEM_MODELS_PLAN.md), [PHASE0_FINDINGS.md](archive/separator/PHASE0_FINDINGS.md), [MODEL_HUB_AND_MODELS_PLAN.md](archive/separator/MODEL_HUB_AND_MODELS_PLAN.md), [AUDIO_PREVIEW_AND_LAB_PLAN.md](archive/separator/AUDIO_PREVIEW_AND_LAB_PLAN.md), [MASTERING_PLAN.md](archive/separator/MASTERING_PLAN.md), [UI_REDESIGN_PLAN.md](archive/separator/UI_REDESIGN_PLAN.md). Исторические документы: ссылки на удалённый Tk-интерфейс (`src/app/gui/`) и `requirements.txt` в них не обновляются | да |
 | [ui-concept/](ui-concept/) | Макеты интерфейса | да |
 | `vendor/` | Скачанные сторонние мануалы и документация API | **нет** (см. ниже) |
 

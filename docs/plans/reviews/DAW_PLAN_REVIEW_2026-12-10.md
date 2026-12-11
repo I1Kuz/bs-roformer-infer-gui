@@ -1,6 +1,6 @@
 # Ревью DAW_ARCHITECTURE_PLAN.md — внешняя ИИ, 2026-12-10
 
-Получено по промпту [daw_plan_strict_review.md](../../prompts/daw_plan_strict_review.md). Сохранено без изменений, кроме перевода абсолютных путей в относительные. Ключевые факты перепроверены по исходникам в `docs/vendor/` (velocity `uint8_t` в `tracktion_MidiNote.h:87`, `parseTime` игнорирует `isBeats`, gitlink JUCE `7ff644f`, VST SDK 3.8.1, CLAP `on_timer` на main thread) — подтвердились. Правки внесены в план v2.
+Получено по промпту [daw_plan_strict_review.md](prompts/daw_plan_strict_review.md). Сохранено без изменений, кроме перевода абсолютных путей в относительные. Ключевые факты перепроверены по исходникам в `docs/vendor/` (velocity `uint8_t` в `tracktion_MidiNote.h:87`, `parseTime` игнорирует `isBeats`, gitlink JUCE `7ff644f`, VST SDK 3.8.1, CLAP `on_timer` на main thread) — подтвердились. Правки внесены в план v2.
 
 ---
 
